@@ -11,7 +11,7 @@
    + Exportar e Importar JSON / Impressão PDF para jogadores e modo offline
    + Loja e Banco da Guilda (Gastar Moedas e catálogo rápido de itens)
    + Nota de Atualizações para todos (incluindo Admin) com dispensa por versão
-   + Modo Administrador por UID (exclusivo)
+   + Modo Administrador por UID (exclusivo) + Recado por UID e para Todos (/todos)
    Criador: Lucas Ramalho Gavasso Trizote
    ========================================================================== */
 
@@ -38,13 +38,13 @@ const STORAGE_KEYS = Object.freeze({
    Ao alterar o "version" quando lançar uma nova atualização, a nota volta a aparecer
    para quem dispensou a versão anterior. */
 const SITE_RELEASE_NOTE = Object.freeze({
-  version: "2026-11-27-v2",
+  version: "2026-11-29-v3",
   title: "Novidades da Atualização",
   subtitle: "Novembro de 2026",
   items: Object.freeze([
-    "Textos longos em campos e anotações agora aparecem por inteiro sem cortes na tela do celular.",
-    "O botão de usar habilidade agora mostra retorno claro na própria técnica e avisa caso faltem Pontos de Esforço.",
-    "Aviso de atualizações adicionado no topo para todos os jogadores e também para a conta do administrador."
+    "Correção no envio e leitura de recados por UID específico no prompt do administrador.",
+    "Novo comando /todos <min> <texto> para enviar recados a todos os jogadores na nuvem.",
+    "Textos longos em campos e anotações continuam sem cortes e com retorno claro nas habilidades."
   ])
 });
 
@@ -88,9 +88,10 @@ const GUILD_SHOP_CATALOG = Object.freeze([
 const ADMIN_COMMAND_CATALOG = Object.freeze([
   { cmd: "/uid", syntax: "/uid <UID>", desc: "Carregar ou trocar UID alvo" },
   { cmd: "/minha", syntax: "/minha", desc: "Voltar para a própria ficha" },
-  { cmd: "/recado", syntax: "/recado <min> <texto>", desc: "Enviar recado normal (até 24h)" },
-  { cmd: "/urgente", syntax: "/urgente <min> <texto>", desc: "Enviar recado urgente (até 24h)" },
-  { cmd: "/remover", syntax: "/remover", desc: "Remover recado ativo do UID" },
+  { cmd: "/recado", syntax: "/recado <min> <texto>", desc: "Enviar recado ao UID alvo (até 24h)" },
+  { cmd: "/urgente", syntax: "/urgente <min> <texto>", desc: "Enviar recado urgente ao UID alvo" },
+  { cmd: "/todos", syntax: "/todos <min> <texto>", desc: "Enviar recado a todos os jogadores" },
+  { cmd: "/remover", syntax: "/remover", desc: "Remover recado ativo do alvo ou de todos" },
   { cmd: "/ler", syntax: "/ler [on|off]", desc: "Alternar modo somente leitura" },
   { cmd: "/stats", syntax: "/stats", desc: "Ajustar Nível, Rank e Espaços" },
   { cmd: "/modelo", syntax: "/modelo [iniciante|veterano|elite]", desc: "Clonar modelo base na ficha" },
@@ -1101,7 +1102,7 @@ async function handleDeleteCurrentAccountSlot() {
 }
 
 /* --------------------------------------------------------------------------
-   Mensagens Temporárias do Admin por UID (Normal/Urgente até 24h)
+   Mensagens Temporárias do Admin por UID e para Todos (Normal/Urgente até 24h)
    -------------------------------------------------------------------------- */
 function normalizeNoticeMinutes(rawMinutes) {
   const num = Number(rawMinutes);
@@ -1477,6 +1478,9 @@ function resolveCommandNameFromInput(rawInput) {
   if (normalizedToken === "/exportar" || normalizedToken === "/importar") {
     return "/json";
   }
+  if (normalizedToken === "/todosurgente" || normalizedToken === "/all") {
+    return "/todos";
+  }
   if (normalizedToken === "/help") {
     return "/ajuda";
   }
@@ -1642,7 +1646,35 @@ function renderAdminCommandFunctionsBelow() {
     return;
   }
 
-  if (cmd === "/recado" || cmd === "/urgente" || cmd === "/remover") {
+  if (cmd === "/recado" || cmd === "/urgente" || cmd === "/todos" || cmd === "/remover") {
+    const targetRow = document.createElement("div");
+    targetRow.style.cssText = "display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px;";
+
+    const targetUidInput = document.createElement("input");
+    targetUidInput.type = "text";
+    targetUidInput.value = state.adminDraftUid || state.adminTargetUid || (state.user ? state.user.uid : "");
+    targetUidInput.placeholder = "UID do jogador específico...";
+    targetUidInput.style.cssText = "flex: 1 1 220px; padding: 6px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.22); background: #0a0e12; color: #fff; font-size: 12px;";
+    targetUidInput.addEventListener("input", () => {
+      state.adminDraftUid = targetUidInput.value;
+    });
+
+    const useActiveUidBtn = document.createElement("button");
+    useActiveUidBtn.type = "button";
+    useActiveUidBtn.textContent = "Usar UID alvo atual";
+    useActiveUidBtn.style.cssText = "padding: 6px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.22); background: transparent; color: #ffd966; font-size: 11px; cursor: pointer;";
+    useActiveUidBtn.addEventListener("click", () => {
+      const active = sanitizeTargetUid(state.adminTargetUid || (state.user ? state.user.uid : ""));
+      if (active) {
+        state.adminDraftUid = active;
+        targetUidInput.value = active;
+      }
+    });
+
+    targetRow.appendChild(targetUidInput);
+    targetRow.appendChild(useActiveUidBtn);
+    box.appendChild(targetRow);
+
     const row = document.createElement("div");
     row.style.cssText = "display: flex; flex-wrap: wrap; gap: 8px; align-items: center;";
 
@@ -1650,7 +1682,9 @@ function renderAdminCommandFunctionsBelow() {
     msgInput.type = "text";
     msgInput.maxLength = 600;
     msgInput.value = state.adminDraftNoticeText || "";
-    msgInput.placeholder = "Escreva a mensagem para o UID alvo...";
+    msgInput.placeholder = cmd === "/todos"
+      ? "Escreva a mensagem para TODOS os jogadores..."
+      : "Escreva a mensagem para o UID informado...";
     msgInput.style.cssText = "flex: 1 1 200px; padding: 7px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.22); background: #0a0e12; color: #fff; font-size: 12px;";
     msgInput.addEventListener("input", () => {
       state.adminDraftNoticeText = msgInput.value;
@@ -1687,12 +1721,25 @@ function renderAdminCommandFunctionsBelow() {
       state.adminDraftNoticeMinutes = normalizeNoticeMinutes(durSelect.value);
     });
 
-    const sendBtn = document.createElement("button");
-    sendBtn.type = "button";
-    sendBtn.textContent = "Enviar recado";
-    sendBtn.style.cssText = "padding: 7px 11px; border-radius: 7px; border: none; background: #c48b1b; color: #111; font-weight: 700; font-size: 12px; cursor: pointer;";
-    sendBtn.addEventListener("click", () =>
+    const sendSingleBtn = document.createElement("button");
+    sendSingleBtn.type = "button";
+    sendSingleBtn.textContent = "Enviar para UID";
+    sendSingleBtn.style.cssText = "padding: 7px 11px; border-radius: 7px; border: none; background: #c48b1b; color: #111; font-weight: 700; font-size: 12px; cursor: pointer;";
+    sendSingleBtn.addEventListener("click", () =>
       handleAdminSendNotice({
+        text: msgInput.value,
+        minutes: durSelect.value,
+        priority: prioSelect.value,
+        targetUid: targetUidInput.value
+      })
+    );
+
+    const sendAllBtn = document.createElement("button");
+    sendAllBtn.type = "button";
+    sendAllBtn.textContent = "Enviar para TODOS";
+    sendAllBtn.style.cssText = "padding: 7px 11px; border-radius: 7px; border: none; background: #2b8a6e; color: #fff; font-weight: 700; font-size: 12px; cursor: pointer;";
+    sendAllBtn.addEventListener("click", () =>
+      handleAdminSendNoticeToAll({
         text: msgInput.value,
         minutes: durSelect.value,
         priority: prioSelect.value
@@ -1703,22 +1750,23 @@ function renderAdminCommandFunctionsBelow() {
     clearBtn.type = "button";
     clearBtn.textContent = "Remover recado";
     clearBtn.style.cssText = "padding: 7px 11px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.25); background: transparent; color: #e4e4ec; font-size: 12px; cursor: pointer;";
-    clearBtn.addEventListener("click", handleAdminClearNotice);
+    clearBtn.addEventListener("click", () => handleAdminClearNotice(undefined, targetUidInput.value));
 
     row.appendChild(msgInput);
     row.appendChild(prioSelect);
     row.appendChild(durSelect);
-    row.appendChild(sendBtn);
+    row.appendChild(sendSingleBtn);
+    row.appendChild(sendAllBtn);
     row.appendChild(clearBtn);
     box.appendChild(row);
 
     const preview = document.createElement("div");
     preview.style.cssText = "margin-top: 8px; font-size: 12px; color: #ffe082;";
     if (!state.activeNotice || Date.now() >= (state.activeNotice.expiresAt || 0)) {
-      preview.textContent = "Recado ativo no alvo: nenhum recado ativo no momento.";
+      preview.textContent = "Recado ativo na ficha exibida: nenhum recado ativo no momento.";
     } else {
       const tag = state.activeNotice.priority === "urgent" ? "[URGENTE]" : "[Normal]";
-      preview.textContent = `Recado ativo no alvo ${tag} (${formatRemainingTimeLabel(state.activeNotice.expiresAt)}): "${state.activeNotice.msg}"`;
+      preview.textContent = `Recado ativo ${tag} (${formatRemainingTimeLabel(state.activeNotice.expiresAt)}): "${state.activeNotice.msg}"`;
     }
     box.appendChild(preview);
     return;
@@ -2015,7 +2063,7 @@ function ensureAdminBarElement() {
   const promptInput = document.createElement("input");
   promptInput.type = "text";
   promptInput.id = "admin-prompt-input";
-  promptInput.placeholder = "Digite um comando (ex: /uid, /recado 30 Oi, /ler, /stats, /modelo, /diff, /json, /log)...";
+  promptInput.placeholder = "Digite um comando (ex: /uid, /recado 30 Oi, /todos 60 Aviso, /ler, /stats, /modelo)...";
   promptInput.autocomplete = "off";
   promptInput.spellcheck = false;
   promptInput.setAttribute("aria-label", "Prompt de comando do administrador");
@@ -2096,6 +2144,7 @@ async function handleAdminPromptSubmit(event) {
   if (!raw) return;
 
   const parts = raw.split(/\s+/);
+  const rawFirst = parts[0].toLowerCase();
   const cmd = resolveCommandNameFromInput(parts[0]);
   state.adminActiveCommand = cmd;
   renderActiveCommandsStrip();
@@ -2121,20 +2170,45 @@ async function handleAdminPromptSubmit(event) {
     return;
   }
 
-  if ((cmd === "/recado" || cmd === "/urgente") && parts.length >= 3) {
+  if (cmd === "/todos" && parts.length >= 3) {
     const minutes = normalizeNoticeMinutes(parts[1]);
     const text = parts.slice(2).join(" ");
-    const priority = cmd === "/urgente" ? "urgent" : state.adminDraftNoticePriority;
+    const priority = rawFirst === "/todosurgente" ? "urgent" : state.adminDraftNoticePriority;
     state.adminDraftNoticeText = text;
     state.adminDraftNoticeMinutes = minutes;
     state.adminDraftNoticePriority = priority;
-    await handleAdminSendNotice({ text, minutes, priority });
+    await handleAdminSendNoticeToAll({ text, minutes, priority });
+    renderAdminCommandFunctionsBelow();
+    return;
+  }
+
+  if ((cmd === "/recado" || cmd === "/urgente") && parts.length >= 3) {
+    let idx = 1;
+    let explicitUid = "";
+    const candidateUid = sanitizeTargetUid(parts[1]);
+    if (candidateUid && parts.length >= 4) {
+      explicitUid = candidateUid;
+      idx = 2;
+    }
+    const minutes = normalizeNoticeMinutes(parts[idx]);
+    const text = parts.slice(idx + 1).join(" ");
+    const priority = cmd === "/urgente" ? "urgent" : state.adminDraftNoticePriority;
+    if (explicitUid) state.adminDraftUid = explicitUid;
+    state.adminDraftNoticeText = text;
+    state.adminDraftNoticeMinutes = minutes;
+    state.adminDraftNoticePriority = priority;
+    await handleAdminSendNotice({
+      text,
+      minutes,
+      priority,
+      targetUid: explicitUid || undefined
+    });
     renderAdminCommandFunctionsBelow();
     return;
   }
 
   if (cmd === "/remover") {
-    await handleAdminClearNotice();
+    await handleAdminClearNotice(undefined, parts[1] || undefined);
     renderAdminCommandFunctionsBelow();
     return;
   }
@@ -2327,6 +2401,7 @@ async function handleAdminLoadTargetUid(rawUidOverride) {
   appendAdminLog(`Ficha carregada do UID ${uid}`);
   setStatusBanner(`Carregando ficha do UID ${uid}...`, "info");
   await loadFromFirestore(uid, uid !== state.user.uid);
+  renderAdminCommandFunctionsBelow();
 }
 
 async function handleAdminReturnToOwnSheet(event) {
@@ -2341,6 +2416,33 @@ async function handleAdminReturnToOwnSheet(event) {
   appendAdminLog("Retornou para a própria ficha do Admin");
   setStatusBanner("Voltando para a sua própria ficha...", "info");
   await loadFromFirestore(state.user.uid, false);
+  renderAdminCommandFunctionsBelow();
+}
+
+async function writeNoticeToSingleUid(targetUid, encodedPayload) {
+  const { doc, getDoc, setDoc } = state.firebaseModules.firestoreMod;
+  const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
+  const snap = await getDoc(docRef);
+
+  const existingFields =
+    snap.exists() && snap.data() && snap.data().fields && typeof snap.data().fields === "object"
+      ? snap.data().fields
+      : createSafeRecord();
+
+  const nextFields = createSafeRecord();
+  Object.entries(existingFields).forEach(([k, v]) => {
+    if (isValidFieldKey(k)) {
+      nextFields[k] = v;
+    }
+  });
+  nextFields[ADMIN_NOTICE_FIELD_KEY] = encodedPayload;
+
+  await setDoc(docRef, {
+    fields: nextFields,
+    atualizadoEm: new Date().toISOString()
+  });
+
+  return nextFields;
 }
 
 async function handleAdminSendNotice(overrideData) {
@@ -2349,9 +2451,13 @@ async function handleAdminSendNotice(overrideData) {
     return;
   }
 
-  const targetUid = sanitizeTargetUid(state.adminTargetUid || state.adminDraftUid || state.user.uid);
+  const targetUid = sanitizeTargetUid(
+    overrideData && overrideData.targetUid !== undefined
+      ? overrideData.targetUid
+      : (state.adminDraftUid || state.adminTargetUid || state.user.uid)
+  );
   if (!targetUid) {
-    setStatusBanner("Carregue ou informe um UID válido para enviar a mensagem.", "warning");
+    setStatusBanner("Informe ou carregue um UID válido para enviar a mensagem específica.", "warning");
     return;
   }
 
@@ -2367,35 +2473,17 @@ async function handleAdminSendNotice(overrideData) {
     return;
   }
 
+  state.adminDraftUid = targetUid;
   state.adminTargetUid = targetUid;
   saveAdminTargetUidToStorage(targetUid);
   recordRecentAdminUid(targetUid);
-
-  const { doc, getDoc, setDoc } = state.firebaseModules.firestoreMod;
-  const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
+  updateAdminBarUI();
 
   try {
-    const snap = await getDoc(docRef);
-    const existingFields =
-      snap.exists() && snap.data() && snap.data().fields && typeof snap.data().fields === "object"
-        ? snap.data().fields
-        : createSafeRecord();
-
-    const nextFields = createSafeRecord();
-    Object.entries(existingFields).forEach(([k, v]) => {
-      if (isValidFieldKey(k)) {
-        nextFields[k] = v;
-      }
-    });
-    nextFields[ADMIN_NOTICE_FIELD_KEY] = encodedPayload;
-
-    await setDoc(docRef, {
-      fields: nextFields,
-      atualizadoEm: new Date().toISOString()
-    });
+    const nextFields = await writeNoticeToSingleUid(targetUid, encodedPayload);
     state.lastCloudWriteAt = Date.now();
-
     state.adminDraftNoticeText = "";
+
     if (getActiveTargetUid() === targetUid) {
       state.activeNotice = parseActiveNoticeFromFields(nextFields);
       scheduleNoticeExpiryCheck();
@@ -2403,7 +2491,7 @@ async function handleAdminSendNotice(overrideData) {
     }
 
     renderAdminCommandFunctionsBelow();
-    appendAdminLog(`Recado (${priority === "urgent" ? "Urgente" : "Normal"}, ${formatDurationLabel(minutes)}) enviado para ${targetUid}`);
+    appendAdminLog(`Recado (${priority === "urgent" ? "Urgente" : "Normal"}, ${formatDurationLabel(minutes)}) enviado para UID ${targetUid}`);
     setStatusBanner(
       `Mensagem enviada para o UID ${targetUid} (duração: ${formatDurationLabel(minutes)}).`,
       "success"
@@ -2419,11 +2507,140 @@ async function handleAdminSendNotice(overrideData) {
   }
 }
 
-async function handleAdminClearNotice(event) {
+async function handleAdminSendNoticeToAll(overrideData) {
+  if (!isCurrentUserAdmin() || !state.firebaseReady || !state.db || !state.firebaseModules) {
+    setStatusBanner("Apenas o admin conectado ao Firebase pode enviar mensagens para todos.", "error");
+    return;
+  }
+
+  const rawText = overrideData && overrideData.text !== undefined ? overrideData.text : state.adminDraftNoticeText;
+  const rawMin = overrideData && overrideData.minutes !== undefined ? overrideData.minutes : state.adminDraftNoticeMinutes;
+  const rawPrio = overrideData && overrideData.priority !== undefined ? overrideData.priority : state.adminDraftNoticePriority;
+
+  const minutes = normalizeNoticeMinutes(rawMin);
+  const priority = normalizeNoticePriority(rawPrio);
+  const encodedPayload = buildEncodedNoticePayload(rawText, minutes, priority);
+  if (!encodedPayload) {
+    setStatusBanner("Escreva uma mensagem antes de enviar para todos os jogadores.", "warning");
+    return;
+  }
+
+  const { collection, getDocs, doc, getDoc, setDoc } = state.firebaseModules.firestoreMod;
+
+  try {
+    const uidSet = new Set();
+    const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
+    snapAll.forEach((docSnap) => {
+      const cleanId = sanitizeTargetUid(docSnap.id);
+      if (cleanId && cleanId !== ADMIN_UID && !cleanId.startsWith("__")) {
+        uidSet.add(cleanId);
+      }
+    });
+
+    (state.adminRecentUids || []).forEach((recentId) => {
+      const cleanId = sanitizeTargetUid(recentId);
+      if (cleanId && cleanId !== ADMIN_UID) {
+        uidSet.add(cleanId);
+      }
+    });
+
+    const allTargetUids = Array.from(uidSet);
+    if (!allTargetUids.length) {
+      setStatusBanner("Nenhum jogador encontrado na coleção para receber a mensagem global.", "warning");
+      return;
+    }
+
+    let sentCount = 0;
+    for (let i = 0; i < allTargetUids.length; i += 1) {
+      const uid = allTargetUids[i];
+      const ref = doc(state.db, FIRESTORE_COLLECTION, uid);
+      const existingSnap = await getDoc(ref);
+      const existingFields =
+        existingSnap.exists() && existingSnap.data() && existingSnap.data().fields && typeof existingSnap.data().fields === "object"
+          ? existingSnap.data().fields
+          : createSafeRecord();
+
+      const nextFields = createSafeRecord();
+      Object.entries(existingFields).forEach(([k, v]) => {
+        if (isValidFieldKey(k)) {
+          nextFields[k] = v;
+        }
+      });
+      nextFields[ADMIN_NOTICE_FIELD_KEY] = encodedPayload;
+
+      await setDoc(ref, {
+        fields: nextFields,
+        atualizadoEm: new Date().toISOString()
+      });
+      sentCount += 1;
+    }
+
+    state.lastCloudWriteAt = Date.now();
+    state.adminDraftNoticeText = "";
+
+    const activeUid = getActiveTargetUid();
+    if (activeUid && allTargetUids.includes(activeUid)) {
+      state.activeNotice = parseActiveNoticeFromFields({ [ADMIN_NOTICE_FIELD_KEY]: encodedPayload });
+      scheduleNoticeExpiryCheck();
+      renderPlayerNoticeBanner();
+    }
+
+    renderAdminCommandFunctionsBelow();
+    appendAdminLog(`Recado (${priority === "urgent" ? "Urgente" : "Normal"}, ${formatDurationLabel(minutes)}) enviado para ${sentCount} jogador(es)`);
+    setStatusBanner(
+      `Mensagem enviada para ${sentCount} jogador(es) (duração: ${formatDurationLabel(minutes)}).`,
+      "success"
+    );
+  } catch (err) {
+    const code = err && typeof err.code === "string" ? err.code : "";
+    setStatusBanner(
+      code === "permission-denied"
+        ? "Permissão negada no Firestore ao enviar mensagem para todos."
+        : "Erro ao enviar mensagem para todos os jogadores.",
+      "error"
+    );
+  }
+}
+
+async function handleAdminClearNotice(event, explicitUidOverride) {
   if (event && event.isTrusted === false) return;
   if (!isCurrentUserAdmin() || !state.firebaseReady || !state.db) return;
 
-  const targetUid = sanitizeTargetUid(state.adminTargetUid || state.adminDraftUid || state.user.uid);
+  const rawUid = explicitUidOverride !== undefined
+    ? explicitUidOverride
+    : (state.adminDraftUid || state.adminTargetUid || state.user.uid);
+
+  if (String(rawUid || "").trim().toLowerCase() === "todos") {
+    const { collection, getDocs, doc, getDoc, setDoc } = state.firebaseModules.firestoreMod;
+    try {
+      const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
+      let cleared = 0;
+      for (const docSnap of snapAll.docs) {
+        const cleanId = sanitizeTargetUid(docSnap.id);
+        if (!cleanId || cleanId === ADMIN_UID) continue;
+        const ref = doc(state.db, FIRESTORE_COLLECTION, cleanId);
+        const curSnap = await getDoc(ref);
+        const curFields = curSnap.exists() && curSnap.data()?.fields ? curSnap.data().fields : createSafeRecord();
+        const nextFields = createSafeRecord();
+        Object.entries(curFields).forEach(([k, v]) => {
+          if (isValidFieldKey(k) && k !== ADMIN_NOTICE_FIELD_KEY) nextFields[k] = v;
+        });
+        await setDoc(ref, { fields: nextFields, atualizadoEm: new Date().toISOString() });
+        cleared += 1;
+      }
+      state.activeNotice = null;
+      scheduleNoticeExpiryCheck();
+      renderPlayerNoticeBanner();
+      renderAdminCommandFunctionsBelow();
+      appendAdminLog(`Recados removidos de ${cleared} jogador(es)`);
+      setStatusBanner(`Recados removidos de ${cleared} jogador(es).`, "success");
+    } catch {
+      setStatusBanner("Erro ao remover recados de todos os jogadores.", "error");
+    }
+    return;
+  }
+
+  const targetUid = sanitizeTargetUid(rawUid);
   if (!targetUid) {
     setStatusBanner("Informe um UID válido para remover o recado.", "warning");
     return;
@@ -3274,7 +3491,7 @@ async function loadFromFirestore(uidToLoad, isRemoteTarget = false) {
   if (!state.firebaseReady || !state.db || !state.firebaseModules) {
     if (!isRemoteTarget) {
       const localData = loadLocalData();
-      if (localData) applySheetData(localData);
+      if (localData) applySheetData(localData, false);
     }
     return;
   }
@@ -3287,7 +3504,7 @@ async function loadFromFirestore(uidToLoad, isRemoteTarget = false) {
     if (snap.exists()) {
       const cloudData = snap.data();
       resetSheetFieldsToDefault();
-      applySheetData(cloudData);
+      applySheetData(cloudData, Boolean(isRemoteTarget));
       if (!isRemoteTarget) {
         saveLocalData(cloudData);
       }
@@ -3302,7 +3519,7 @@ async function loadFromFirestore(uidToLoad, isRemoteTarget = false) {
       if (!isRemoteTarget) {
         const localData = loadLocalData();
         if (localData && localData.fields && Object.keys(localData.fields).length > 0) {
-          applySheetData(localData);
+          applySheetData(localData, false);
           setStatusBanner("Dados locais restaurados. Clique em 'Salvar na nuvem' para sincronizar.", "info");
         } else {
           setStatusBanner("Nova ficha pronta. Preencha os campos para salvar automaticamente.", "info");
@@ -3315,7 +3532,7 @@ async function loadFromFirestore(uidToLoad, isRemoteTarget = false) {
     const code = err && typeof err.code === "string" ? err.code : "";
     if (!isRemoteTarget) {
       const localData = loadLocalData();
-      if (localData) applySheetData(localData);
+      if (localData) applySheetData(localData, false);
     }
     setStatusBanner(
       code === "permission-denied"
