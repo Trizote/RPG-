@@ -248,6 +248,7 @@ const state = {
   heartbeatTimer: null,
   isSaving: false,
   isDeleting: false,
+  isSubmittingSupport: false,
   lastSavedSnapshot: "",
   baselineFields: createSafeRecord(),
   lastCloudWriteAt: 0,
@@ -528,6 +529,7 @@ function loadSupportTicketsLocal() {
 async function handleSupportFormSubmit(event) {
   event.preventDefault();
   if (event && event.isTrusted === false) return;
+  if (state.isSubmittingSupport) return;
 
   const subject = sanitizeSingleLine(document.getElementById("suporte-assunto")?.value || "Geral", 80);
   const message = sanitizeText(document.getElementById("suporte-mensagem")?.value || "", 1500).trim();
@@ -537,38 +539,66 @@ async function handleSupportFormSubmit(event) {
     return;
   }
 
-  const ticket = {
-    id: `sup-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    subject,
-    message,
-    mode: state.user ? "online" : "offline",
-    uid: state.user ? state.user.uid : "offline",
-    status: "open",
-    createdAt: new Date().toISOString(),
-    completedAt: ""
-  };
+  const currentUid = state.user ? state.user.uid : "offline";
+  const nowMs = Date.now();
+  const hasRecentDuplicate = state.supportTickets.some((item) => {
+    if (item.uid !== currentUid || item.message !== message) return false;
+    const itemTime = Date.parse(item.createdAt || "");
+    return Number.isFinite(itemTime) && nowMs - itemTime < 3000;
+  });
 
-  state.supportTickets = [ticket, ...state.supportTickets].slice(0, 15);
-  persistSupportTicketsLocal();
-
-  if (state.user && !state.offlineMode && state.firebaseReady && state.db && state.firebaseModules) {
-    try {
-      await patchDocumentFieldsSafe(state.user.uid, (nextFields) => {
-        nextFields[SUPPORT_FIELD_KEY] = JSON.stringify(state.supportTickets.slice(0, 10));
-      });
-
-      if (isCurrentUserAdmin()) {
-        refreshAdminSupportInbox();
-      }
-    } catch {
-      // Mantém registro local mesmo se houver falha de rede
-    }
+  if (hasRecentDuplicate) {
+    setSupportStatus("Essa mesma mensagem acabou de ser enviada.", "warning");
+    return;
   }
 
-  const msgEl = document.getElementById("suporte-mensagem");
-  if (msgEl) msgEl.value = "";
-  setSupportStatus("Solicitação de suporte registrada! Você também pode copiar o diagnóstico abaixo.", "success");
-  setStatusBanner("Mensagem enviada para o registro de suporte.", "success");
+  state.isSubmittingSupport = true;
+  const submitBtn = event.target?.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
+
+  try {
+    const ticket = {
+      id: `sup-${nowMs}-${Math.floor(Math.random() * 100000)}`,
+      subject,
+      message,
+      mode: state.user ? "online" : "offline",
+      uid: currentUid,
+      status: "open",
+      createdAt: new Date(nowMs).toISOString(),
+      completedAt: ""
+    };
+
+    const byId = new Map();
+    [ticket, ...state.supportTickets].slice(0, 15).forEach((item) => {
+      if (item && item.id && !byId.has(item.id)) {
+        byId.set(item.id, item);
+      }
+    });
+    state.supportTickets = Array.from(byId.values()).slice(0, 15);
+    persistSupportTicketsLocal();
+
+    if (state.user && !state.offlineMode && state.firebaseReady && state.db && state.firebaseModules) {
+      try {
+        await patchDocumentFieldsSafe(state.user.uid, (nextFields) => {
+          nextFields[SUPPORT_FIELD_KEY] = JSON.stringify(state.supportTickets.slice(0, 10));
+        });
+
+        if (isCurrentUserAdmin()) {
+          await refreshAdminSupportInbox();
+        }
+      } catch {
+        // Mantém registro local mesmo se houver falha de rede
+      }
+    }
+
+    const msgEl = document.getElementById("suporte-mensagem");
+    if (msgEl) msgEl.value = "";
+    setSupportStatus("Solicitação de suporte registrada! Você também pode copiar o diagnóstico abaixo.", "success");
+    setStatusBanner("Mensagem enviada para o registro de suporte.", "success");
+  } finally {
+    state.isSubmittingSupport = false;
+    if (submitBtn) submitBtn.disabled = false;
+  }
 }
 
 async function handleCopySupportDiagnostic() {
@@ -1041,8 +1071,8 @@ function renderAdminSupportInbox(tickets) {
     const row = document.createElement("div");
     row.className = "guilda-loja-item";
     row.style.cssText = isDone
-      ? "opacity: 0.85; background: rgba(16, 24, 30, 0.9); border: 1px solid rgba(126, 240, 200, 0.25);"
-      : "background: rgba(16, 22, 30, 0.95); border: 1px solid rgba(255, 255, 255, 0.14);";
+      ? "opacity: 0.88; background: #101820; border: 1px solid #2e8b70;"
+      : "background: #101722; border: 1px solid #2c3e55;";
 
     const info = document.createElement("div");
     info.style.cssText = "color: #eef2f6; line-height: 1.45;";
@@ -1124,15 +1154,20 @@ async function refreshAdminSupportInbox() {
   try {
     const { collection, getDocs } = state.firebaseModules.firestoreMod;
     const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
-    const allTickets = [];
+    const uniqueById = new Map();
 
     snapAll.forEach((docSnap) => {
       const uid = sanitizeTargetUid(docSnap.id) || docSnap.id;
       const fields = docSnap.data()?.fields;
       const found = parseSupportTicketsFromFields(fields, uid);
-      found.forEach((item) => allTickets.push(item));
+      found.forEach((item) => {
+        if (item.id && !uniqueById.has(item.id)) {
+          uniqueById.set(item.id, item);
+        }
+      });
     });
 
+    const allTickets = Array.from(uniqueById.values());
     allTickets.sort((a, b) => {
       if (a.status !== b.status) {
         return a.status === "open" ? -1 : 1;
