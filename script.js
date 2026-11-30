@@ -1040,11 +1040,13 @@ function renderAdminSupportInbox(tickets) {
     const isDone = t.status === "done";
     const row = document.createElement("div");
     row.className = "guilda-loja-item";
-    if (isDone) {
-      row.style.opacity = "0.78";
-    }
+    row.style.cssText = isDone
+      ? "opacity: 0.85; background: rgba(16, 24, 30, 0.9); border: 1px solid rgba(126, 240, 200, 0.25);"
+      : "background: rgba(16, 22, 30, 0.95); border: 1px solid rgba(255, 255, 255, 0.14);";
 
     const info = document.createElement("div");
+    info.style.cssText = "color: #eef2f6; line-height: 1.45;";
+
     const dateLabel = t.createdAt
       ? new Date(t.createdAt).toLocaleString("pt-BR", {
           day: "2-digit",
@@ -1057,18 +1059,19 @@ function renderAdminSupportInbox(tickets) {
     const statusBadge = document.createElement("span");
     statusBadge.textContent = isDone ? "CONCLUÍDO" : "EM ABERTO";
     statusBadge.style.cssText = isDone
-      ? "display: inline-block; margin-right: 6px; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; background: rgba(43, 138, 110, 0.25); color: #7ef0c8; border: 1px solid rgba(43, 138, 110, 0.55);"
-      : "display: inline-block; margin-right: 6px; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; background: rgba(255, 217, 102, 0.18); color: #ffd966; border: 1px solid rgba(255, 217, 102, 0.45);";
+      ? "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #143d32; color: #8ef5cf; border: 1px solid #2e8b70;"
+      : "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #3d2f12; color: #ffe082; border: 1px solid #b5892a;";
 
     const strongTitle = document.createElement("strong");
     strongTitle.textContent = `[${t.subject}] UID: ${t.uid}${dateLabel ? ` · ${dateLabel}` : ""}`;
+    strongTitle.style.cssText = "color: #ffffff; font-size: 13px;";
 
     const br = document.createElement("br");
     const msgSpan = document.createElement("span");
     msgSpan.textContent = t.message;
-    if (isDone) {
-      msgSpan.style.textDecoration = "line-through";
-    }
+    msgSpan.style.cssText = isDone
+      ? "color: #9fb0be; text-decoration: line-through; word-break: break-word;"
+      : "color: #d8e2eb; word-break: break-word;";
 
     info.appendChild(statusBadge);
     info.appendChild(strongTitle);
@@ -1077,28 +1080,33 @@ function renderAdminSupportInbox(tickets) {
 
     const actions = document.createElement("div");
     actions.className = "auth-acoes";
-    actions.style.cssText = "margin-top: 0; display: flex; flex-wrap: wrap; gap: 6px;";
+    actions.style.cssText = "margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px;";
 
     const doneBtn = document.createElement("button");
     doneBtn.type = "button";
-    doneBtn.className = "btn-arkan btn-verde btn-mini";
+    doneBtn.className = "btn-arkan btn-mini";
     doneBtn.textContent = isDone ? "Reabrir" : "Concluído";
+    doneBtn.style.cssText = isDone
+      ? "background: #274c77; color: #ffffff; border: 1px solid #4c7fb8; font-weight: 700;"
+      : "background: #1b6b52; color: #ffffff; border: 1px solid #35a884; font-weight: 700;";
     doneBtn.addEventListener("click", () => handleAdminToggleSupportTicketStatus(t));
     actions.appendChild(doneBtn);
 
     if (sanitizeTargetUid(t.uid)) {
       const openUidBtn = document.createElement("button");
       openUidBtn.type = "button";
-      openUidBtn.className = "btn-arkan btn-azul btn-mini";
+      openUidBtn.className = "btn-arkan btn-mini";
       openUidBtn.textContent = "Abrir ficha do UID";
+      openUidBtn.style.cssText = "background: #223854; color: #e8f1ff; border: 1px solid #3e6494; font-weight: 600;";
       openUidBtn.addEventListener("click", () => handleAdminLoadTargetUid(t.uid));
       actions.appendChild(openUidBtn);
     }
 
     const delBtn = document.createElement("button");
     delBtn.type = "button";
-    delBtn.className = "btn-arkan btn-perigo btn-mini";
+    delBtn.className = "btn-arkan btn-mini";
     delBtn.textContent = "Excluir";
+    delBtn.style.cssText = "background: #7a1f2b; color: #ffffff; border: 1px solid #c93b4b; font-weight: 700;";
     delBtn.addEventListener("click", () => handleAdminDeleteSupportTicket(t));
     actions.appendChild(delBtn);
 
