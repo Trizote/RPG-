@@ -13,7 +13,7 @@
    + Nota de Atualizações para todos (incluindo Admin) com dispensa por versão
    + Modo Administrador por UID (exclusivo) + Recado por UID e para Todos (/todos)
    + Entrega em Tempo Real (onSnapshot) sem recarregar a página + Fila Segura
-   + Canal de Suporte + Tabela de Usuários Online + Chamados Recebidos (Admin)
+   + Canal de Suporte + Tabela de Usuários Online + Chamados (Concluir / Excluir)
    Criador: Lucas Ramalho Gavasso Trizote
    ========================================================================== */
 
@@ -41,13 +41,13 @@ const STORAGE_KEYS = Object.freeze({
    Ao alterar o "version" quando lançar uma nova atualização, a nota volta a aparecer
    para quem dispensou a versão anterior. */
 const SITE_RELEASE_NOTE = Object.freeze({
-  version: "2026-11-29-v4",
+  version: "2026-11-30-00h-novas-funcoes",
   title: "Novidades da Atualização",
   subtitle: "Novembro de 2026",
   items: Object.freeze([
+    "Mensagens do administrador em tempo real sem precisar recarregar a página.",
     "Nova opção 'Falar com o Suporte' com registro de mensagem e resumo de diagnóstico.",
-    "Tabela de usuários online no momento e caixa de chamados de suporte para o administrador.",
-    "Transições de cores mais suaves ao alternar categorias de Nen e elementos da ficha."
+    "Tabela de usuários online no momento e caixa de chamados de suporte (concluir/excluir) para o administrador."
   ])
 });
 
@@ -447,6 +447,10 @@ async function patchDocumentFieldsSafe(targetUid, mutateFieldsFn, deleteKeys = [
 /* --------------------------------------------------------------------------
    Canal de Suporte ao Usuário + Resumo de Diagnóstico Seguro
    -------------------------------------------------------------------------- */
+function normalizeTicketStatus(rawStatus) {
+  return rawStatus === "done" ? "done" : "open";
+}
+
 function setSupportStatus(message, type = "info") {
   const el = document.getElementById("suporte-status");
   if (!el) return;
@@ -505,7 +509,16 @@ function loadSupportTicketsLocal() {
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      state.supportTickets = parsed.slice(0, 15);
+      state.supportTickets = parsed.slice(0, 15).map((item, idx) => ({
+        id: sanitizeSingleLine(String(item?.id || `sup-local-${idx}`), 64),
+        subject: sanitizeSingleLine(String(item?.subject || "Geral"), 80) || "Geral",
+        message: sanitizeText(String(item?.message || ""), 1500).trim(),
+        mode: sanitizeSingleLine(String(item?.mode || "online"), 20),
+        uid: sanitizeSingleLine(String(item?.uid || "offline"), 128),
+        status: normalizeTicketStatus(item?.status),
+        createdAt: sanitizeSingleLine(String(item?.createdAt || ""), 40),
+        completedAt: sanitizeSingleLine(String(item?.completedAt || ""), 40)
+      }));
     }
   } catch {
     // Ignora falha de storage
@@ -525,12 +538,14 @@ async function handleSupportFormSubmit(event) {
   }
 
   const ticket = {
-    id: `sup-${Date.now()}`,
+    id: `sup-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     subject,
     message,
     mode: state.user ? "online" : "offline",
     uid: state.user ? state.user.uid : "offline",
-    createdAt: new Date().toISOString()
+    status: "open",
+    createdAt: new Date().toISOString(),
+    completedAt: ""
   };
 
   state.supportTickets = [ticket, ...state.supportTickets].slice(0, 15);
@@ -770,7 +785,7 @@ async function refreshAdminOnlineUsersTable() {
 }
 
 /* --------------------------------------------------------------------------
-   Chamados de Suporte Recebidos (Painel Exclusivo do Administrador)
+   Chamados de Suporte Recebidos (Concluir / Excluir - Administrador)
    -------------------------------------------------------------------------- */
 function parseSupportTicketsFromFields(fieldsObj, fallbackUid = "") {
   if (!fieldsObj || typeof fieldsObj !== "object") return [];
@@ -789,12 +804,155 @@ function parseSupportTicketsFromFields(fieldsObj, fallbackUid = "") {
         subject: sanitizeSingleLine(String(item.subject || "Geral"), 80) || "Geral",
         message: sanitizeText(String(item.message || ""), 1500).trim(),
         uid: sanitizeTargetUid(String(item.uid || fallbackUid)) || fallbackUid || "N/A",
+        ownerDocUid: sanitizeTargetUid(fallbackUid) || sanitizeTargetUid(String(item.uid || "")),
         mode: sanitizeSingleLine(String(item.mode || "online"), 20),
-        createdAt: sanitizeSingleLine(String(item.createdAt || ""), 40)
+        status: normalizeTicketStatus(item.status),
+        createdAt: sanitizeSingleLine(String(item.createdAt || ""), 40),
+        completedAt: sanitizeSingleLine(String(item.completedAt || ""), 40)
       }))
       .filter((t) => Boolean(t.message));
   } catch {
     return [];
+  }
+}
+
+async function handleAdminToggleSupportTicketStatus(ticket) {
+  if (!isCurrentUserAdmin() || !ticket) return;
+  const targetDocUid = sanitizeTargetUid(ticket.ownerDocUid || ticket.uid);
+  const nextStatus = ticket.status === "done" ? "open" : "done";
+
+  if (!targetDocUid || !state.firebaseReady || !state.db || !state.firebaseModules) {
+    setStatusBanner("Não foi possível localizar o documento deste chamado no Firestore.", "warning");
+    return;
+  }
+
+  try {
+    await patchDocumentFieldsSafe(targetDocUid, (nextFields) => {
+      const currentList = parseSupportTicketsFromFields(nextFields, targetDocUid);
+      const updatedList = currentList.map((item) => {
+        const sameId = ticket.id && item.id === ticket.id;
+        const sameFallback =
+          !ticket.id &&
+          item.createdAt === ticket.createdAt &&
+          item.message === ticket.message;
+        if (sameId || sameFallback) {
+          return {
+            id: item.id,
+            subject: item.subject,
+            message: item.message,
+            uid: item.uid,
+            mode: item.mode,
+            status: nextStatus,
+            createdAt: item.createdAt,
+            completedAt: nextStatus === "done" ? new Date().toISOString() : ""
+          };
+        }
+        return {
+          id: item.id,
+          subject: item.subject,
+          message: item.message,
+          uid: item.uid,
+          mode: item.mode,
+          status: item.status,
+          createdAt: item.createdAt,
+          completedAt: item.completedAt || ""
+        };
+      });
+
+      if (updatedList.length > 0) {
+        nextFields[SUPPORT_FIELD_KEY] = JSON.stringify(updatedList.slice(0, 10));
+      } else {
+        delete nextFields[SUPPORT_FIELD_KEY];
+      }
+    });
+
+    if (targetDocUid === state.user?.uid) {
+      state.supportTickets = state.supportTickets.map((item) =>
+        item.id === ticket.id
+          ? {
+              ...item,
+              status: nextStatus,
+              completedAt: nextStatus === "done" ? new Date().toISOString() : ""
+            }
+          : item
+      );
+      persistSupportTicketsLocal();
+    }
+
+    appendAdminLog(
+      nextStatus === "done"
+        ? `Chamado marcado como concluído (UID ${targetDocUid})`
+        : `Chamado reaberto (UID ${targetDocUid})`
+    );
+    setStatusBanner(
+      nextStatus === "done"
+        ? "Chamado marcado como concluído."
+        : "Chamado reaberto para em aberto.",
+      "success"
+    );
+    await refreshAdminSupportInbox();
+  } catch (err) {
+    const code = err && typeof err.code === "string" ? err.code : "";
+    setStatusBanner(
+      code === "permission-denied"
+        ? "Permissão negada no Firestore ao atualizar o status do chamado."
+        : "Erro ao atualizar o status do chamado.",
+      "error"
+    );
+  }
+}
+
+async function handleAdminDeleteSupportTicket(ticket) {
+  if (!isCurrentUserAdmin() || !ticket) return;
+  const targetDocUid = sanitizeTargetUid(ticket.ownerDocUid || ticket.uid);
+
+  if (!targetDocUid || !state.firebaseReady || !state.db || !state.firebaseModules) {
+    setStatusBanner("Não foi possível localizar o documento deste chamado no Firestore.", "warning");
+    return;
+  }
+
+  try {
+    await patchDocumentFieldsSafe(targetDocUid, (nextFields) => {
+      const currentList = parseSupportTicketsFromFields(nextFields, targetDocUid);
+      const filteredList = currentList
+        .filter((item) => {
+          if (ticket.id) return item.id !== ticket.id;
+          return !(item.createdAt === ticket.createdAt && item.message === ticket.message);
+        })
+        .map((item) => ({
+          id: item.id,
+          subject: item.subject,
+          message: item.message,
+          uid: item.uid,
+          mode: item.mode,
+          status: item.status,
+          createdAt: item.createdAt,
+          completedAt: item.completedAt || ""
+        }));
+
+      if (filteredList.length > 0) {
+        nextFields[SUPPORT_FIELD_KEY] = JSON.stringify(filteredList.slice(0, 10));
+      } else {
+        delete nextFields[SUPPORT_FIELD_KEY];
+      }
+    });
+
+    if (targetDocUid === state.user?.uid) {
+      state.supportTickets = state.supportTickets.filter((item) => item.id !== ticket.id);
+      persistSupportTicketsLocal();
+    }
+
+    appendAdminLog(`Chamado de suporte excluído (UID ${targetDocUid})`);
+    setStatusBanner("Chamado de suporte excluído com sucesso.", "success");
+    await refreshAdminSupportInbox();
+  } catch (err) {
+    const code = err && typeof err.code === "string" ? err.code : "";
+    setStatusBanner(
+      code === "permission-denied"
+        ? "Permissão negada no Firestore ao excluir o chamado."
+        : "Erro ao excluir o chamado de suporte.",
+      "error"
+    );
   }
 }
 
@@ -874,11 +1032,17 @@ function renderAdminSupportInbox(tickets) {
     return;
   }
 
-  summary.textContent = `${tickets.length} chamado(s) encontrado(s).`;
+  const openCount = tickets.filter((t) => t.status !== "done").length;
+  const doneCount = tickets.length - openCount;
+  summary.textContent = `${tickets.length} chamado(s) · ${openCount} em aberto · ${doneCount} concluído(s).`;
 
   tickets.forEach((t) => {
+    const isDone = t.status === "done";
     const row = document.createElement("div");
     row.className = "guilda-loja-item";
+    if (isDone) {
+      row.style.opacity = "0.78";
+    }
 
     const info = document.createElement("div");
     const dateLabel = t.createdAt
@@ -890,20 +1054,37 @@ function renderAdminSupportInbox(tickets) {
         })
       : "";
 
+    const statusBadge = document.createElement("span");
+    statusBadge.textContent = isDone ? "CONCLUÍDO" : "EM ABERTO";
+    statusBadge.style.cssText = isDone
+      ? "display: inline-block; margin-right: 6px; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; background: rgba(43, 138, 110, 0.25); color: #7ef0c8; border: 1px solid rgba(43, 138, 110, 0.55);"
+      : "display: inline-block; margin-right: 6px; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; background: rgba(255, 217, 102, 0.18); color: #ffd966; border: 1px solid rgba(255, 217, 102, 0.45);";
+
     const strongTitle = document.createElement("strong");
     strongTitle.textContent = `[${t.subject}] UID: ${t.uid}${dateLabel ? ` · ${dateLabel}` : ""}`;
 
     const br = document.createElement("br");
     const msgSpan = document.createElement("span");
     msgSpan.textContent = t.message;
+    if (isDone) {
+      msgSpan.style.textDecoration = "line-through";
+    }
 
+    info.appendChild(statusBadge);
     info.appendChild(strongTitle);
     info.appendChild(br);
     info.appendChild(msgSpan);
 
     const actions = document.createElement("div");
     actions.className = "auth-acoes";
-    actions.style.marginTop = "0";
+    actions.style.cssText = "margin-top: 0; display: flex; flex-wrap: wrap; gap: 6px;";
+
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "btn-arkan btn-verde btn-mini";
+    doneBtn.textContent = isDone ? "Reabrir" : "Concluído";
+    doneBtn.addEventListener("click", () => handleAdminToggleSupportTicketStatus(t));
+    actions.appendChild(doneBtn);
 
     if (sanitizeTargetUid(t.uid)) {
       const openUidBtn = document.createElement("button");
@@ -913,6 +1094,13 @@ function renderAdminSupportInbox(tickets) {
       openUidBtn.addEventListener("click", () => handleAdminLoadTargetUid(t.uid));
       actions.appendChild(openUidBtn);
     }
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-arkan btn-perigo btn-mini";
+    delBtn.textContent = "Excluir";
+    delBtn.addEventListener("click", () => handleAdminDeleteSupportTicket(t));
+    actions.appendChild(delBtn);
 
     row.appendChild(info);
     row.appendChild(actions);
@@ -937,7 +1125,12 @@ async function refreshAdminSupportInbox() {
       found.forEach((item) => allTickets.push(item));
     });
 
-    allTickets.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    allTickets.sort((a, b) => {
+      if (a.status !== b.status) {
+        return a.status === "open" ? -1 : 1;
+      }
+      return String(b.createdAt).localeCompare(String(a.createdAt));
+    });
     renderAdminSupportInbox(allTickets.slice(0, 40));
   } catch {
     if (summary) {
