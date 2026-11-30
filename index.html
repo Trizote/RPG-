@@ -94,6 +94,12 @@
         </div>
       </div>
 
+      <div class="auth-acoes suporte-entrada-acoes">
+        <button type="button" id="btn-abrir-suporte-entrada" class="btn-arkan btn-azul btn-mini">
+          Falar com o Suporte
+        </button>
+      </div>
+
       <p class="entrada-rodape">
         Desenvolvido por <strong>Lucas Ramalho Gavasso Trizote</strong> · Conforme LGPD (Lei nº 13.709/2018).
       </p>
@@ -116,6 +122,7 @@
         <a href="#historico" class="aba-btn" data-secao-alvo="historico">Histórico</a>
         <a href="#guilda" class="aba-btn" data-secao-alvo="guilda">Guilda</a>
         <a href="#privacidade-lgpd" class="aba-btn" data-secao-alvo="privacidade-lgpd">Privacidade (LGPD)</a>
+        <button type="button" id="btn-abrir-suporte" class="aba-btn">Suporte</button>
         <button type="button" id="btn-save-sheet" class="aba-btn aba-btn-destaque">Salvar Ficha</button>
         <button type="button" id="btn-voltar-entrada" class="aba-btn">Trocar Acesso / Sair</button>
       </nav>
@@ -137,6 +144,7 @@
               </p>
               <div class="auth-acoes">
                 <button type="button" id="auth-sync-btn" class="btn-arkan btn-azul">Salvar na nuvem</button>
+                <button type="button" id="btn-abrir-suporte-sessao" class="btn-arkan btn-roxo">Falar com o Suporte</button>
                 <button type="button" id="sheet-clear-open-btn" class="btn-arkan btn-perigo">Excluir ficha</button>
                 <button type="button" id="auth-logout-btn" class="btn-arkan btn-roxo">Sair</button>
                 <button type="button" id="auth-delete-open-btn" class="btn-arkan btn-perigo">Excluir conta</button>
@@ -178,6 +186,7 @@
                 Modo ativo: <strong>Offline / Local</strong> — as informações <strong>não ficam salvas se você carregar a página novamente</strong>.
               </p>
               <div class="auth-acoes">
+                <button type="button" id="btn-abrir-suporte-offline" class="btn-arkan btn-roxo">Falar com o Suporte</button>
                 <button type="button" id="sheet-clear-offline-btn" class="btn-arkan btn-perigo">Excluir ficha</button>
                 <button type="button" id="btn-ir-login-nuvem" class="btn-arkan btn-azul">Entrar com conta Firebase</button>
               </div>
@@ -190,6 +199,36 @@
             <button type="button" id="btn-importar-json-usuario" class="btn-arkan btn-roxo btn-mini">Importar JSON</button>
             <button type="button" id="btn-imprimir-ficha-pdf" class="btn-arkan btn-azul btn-mini">Imprimir / Salvar PDF</button>
             <input type="file" id="input-arquivo-json-usuario" accept=".json,application/json" hidden>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tabela Exclusiva do Administrador: Quem Está Online no Momento -->
+      <section id="admin-online-section" class="secao" hidden aria-label="Usuários online no momento">
+        <div class="card">
+          <div class="card-header roxo-vivo">Usuários Online no Momento (Administrador)</div>
+          <div class="admin-online-toolbar">
+            <span id="admin-online-resumo" class="texto-nen">Aguardando sincronização de presença...</span>
+            <button type="button" id="btn-atualizar-online" class="btn-arkan btn-azul btn-mini">Atualizar Tabela</button>
+          </div>
+          <div class="tabela-scroll">
+            <table class="tabela-ficha" id="tabela-usuarios-online">
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Agente / Usuário</th>
+                  <th>UID</th>
+                  <th>Modo / Seção</th>
+                  <th>Última Atividade</th>
+                  <th>Ação</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-usuarios-online">
+                <tr>
+                  <td colspan="6">Nenhum usuário online registrado no momento.</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -1061,15 +1100,20 @@
           </p>
         </div>
 
-        <button
-          type="button"
-          id="btn-rodape-detalhes"
-          class="rodape-btn-detalhes"
-          aria-expanded="true"
-          aria-controls="rodape-painel-lgpd"
-        >
-          Detalhes LGPD
-        </button>
+        <div class="auth-acoes">
+          <button type="button" id="btn-abrir-suporte-rodape" class="rodape-btn-detalhes">
+            Falar com o Suporte
+          </button>
+          <button
+            type="button"
+            id="btn-rodape-detalhes"
+            class="rodape-btn-detalhes"
+            aria-expanded="true"
+            aria-controls="rodape-painel-lgpd"
+          >
+            Detalhes LGPD
+          </button>
+        </div>
       </div>
 
       <div id="rodape-painel-lgpd" class="rodape-painel-lgpd">
@@ -1078,6 +1122,39 @@
         </p>
       </div>
     </footer>
+
+    <!-- Modal / Painel de Falar com o Suporte -->
+    <div id="suporte-modal" class="suporte-modal" role="dialog" aria-modal="true" aria-labelledby="suporte-titulo" hidden>
+      <div class="suporte-modal-box">
+        <div class="card-header roxo suporte-modal-header">
+          <span id="suporte-titulo">Falar com o Suporte — Ordem de Arkan</span>
+          <button type="button" id="btn-fechar-suporte" class="btn-senha-vis" aria-label="Fechar janela de suporte">Fechar</button>
+        </div>
+        <p class="texto-nen">
+          Encontrou algum problema na ficha, na sincronização ou na conta? Envie uma mensagem direta ou copie o resumo de diagnóstico para o suporte.
+        </p>
+        <div id="suporte-status" class="entrada-status" role="status" aria-live="polite" hidden></div>
+        <form id="suporte-form" novalidate>
+          <div class="campo-hist">
+            <label for="suporte-assunto">Assunto</label>
+            <select id="suporte-assunto">
+              <option value="Conta e Login">Conta e Login (Firebase)</option>
+              <option value="Ficha e Cálculos">Ficha, Nen, Perícias ou Inventário</option>
+              <option value="Bug ou Erro Visual">Bug, Layout ou Erro na Tela</option>
+              <option value="Sugestão ou Dúvida">Sugestão ou Dúvida Geral</option>
+            </select>
+          </div>
+          <div class="campo-hist">
+            <label for="suporte-mensagem">Descrição do problema ou mensagem</label>
+            <textarea id="suporte-mensagem" rows="4" placeholder="Explique o que aconteceu ou o que você precisa..."></textarea>
+          </div>
+          <div class="auth-acoes">
+            <button type="submit" id="btn-enviar-suporte" class="btn-arkan btn-azul">Registrar / Enviar ao Suporte</button>
+            <button type="button" id="btn-copiar-suporte" class="btn-arkan btn-roxo">Copiar Mensagem + Diagnóstico</button>
+          </div>
+        </form>
+      </div>
+    </div>
 
     <!-- Aviso LGPD -->
     <aside id="lgpd-banner" class="lgpd-banner" role="region" aria-label="Aviso de privacidade e armazenamento" hidden>

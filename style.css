@@ -22,6 +22,10 @@
   --nen-destaque: #f4c95d;
   --nen-fundo-suave: rgba(38, 153, 188, 0.12);
   --nen-texto-contraste: #051116;
+
+  /* Duração e curva para trocas de cores fluidas */
+  --transicao-cor: 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  --transicao-rapida: 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Reforço: verde / amarelo-dourado */
@@ -82,6 +86,44 @@ html[data-nen-categoria="especializacao"] {
   --nen-destaque: #ffffff;
   --nen-fundo-suave: rgba(88, 28, 135, 0.28);
   --nen-texto-contraste: #ffffff;
+}
+
+/* Transições fluidas nos elementos afetados pela troca de tema/Nen */
+.topo,
+.secao-ativa-indicador,
+.secao-ativa-indicador strong,
+.subtitulo-nen,
+.nota-nen,
+.titulo-secao,
+.aba-btn,
+.card,
+.card-header,
+.tabela-ficha th,
+.tabela-ficha td,
+.pericia-nome,
+.attr-tag,
+.attr-box,
+.attr-box label,
+.destaque-num,
+.nen-hex-box,
+.nen-hex-poligono,
+.nen-node circle,
+.nen-node text,
+.hab-item-card,
+.rodape,
+.rodape-selo,
+.rodape-nome-destaque,
+.rodape-projeto-tag,
+.rodape-btn-detalhes {
+  transition:
+    background var(--transicao-cor),
+    background-color var(--transicao-cor),
+    border-color var(--transicao-cor),
+    color var(--transicao-cor),
+    box-shadow var(--transicao-cor),
+    fill var(--transicao-cor),
+    stroke var(--transicao-cor),
+    transform var(--transicao-rapida);
 }
 
 html[data-nen-categoria] .topo {
@@ -172,6 +214,7 @@ html[data-nen-categoria] .tabela-nen tbody tr.nen-linha-ativa td {
 html {
   max-width: 100%;
   overflow-x: hidden;
+  scroll-behavior: smooth;
 }
 
 body {
@@ -186,6 +229,7 @@ body {
   overflow-x: hidden;
   padding-bottom: 92px;
   -webkit-font-smoothing: antialiased;
+  transition: background var(--transicao-cor), color var(--transicao-cor);
 }
 
 /* Ecrã de Entrada Dedicado + Título Superior em 3D */
@@ -284,6 +328,8 @@ body {
   border-radius: 9px;
   font-size: 0.88rem;
   margin-bottom: 16px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .entrada-opcoes {
@@ -300,7 +346,7 @@ body {
   display: flex;
   flex-direction: column;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.34);
-  transition: transform 0.2s ease, border-color 0.2s ease;
+  transition: transform var(--transicao-rapida), border-color var(--transicao-cor);
 }
 
 .entrada-card:hover {
@@ -331,8 +377,13 @@ body {
   margin-top: auto;
 }
 
+.suporte-entrada-acoes {
+  justify-content: center;
+  margin-top: 16px;
+}
+
 .entrada-rodape {
-  margin-top: 20px;
+  margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid var(--borda-sutil);
   font-size: 0.8rem;
@@ -410,7 +461,6 @@ body {
   font-weight: 600;
   border: 1px solid var(--borda-sutil);
   cursor: pointer;
-  transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
 }
 
 .aba-btn:hover {
@@ -468,7 +518,6 @@ body {
   padding: 14px;
   margin-bottom: 14px;
   box-shadow: var(--sombra-card);
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
   min-width: 0;
   overflow: visible;
 }
@@ -506,7 +555,7 @@ input, select, textarea {
   padding: 8px 10px;
   border-radius: 7px;
   font-size: clamp(0.82rem, 2.3vw, 0.9rem);
-  transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+  transition: border-color var(--transicao-rapida), box-shadow var(--transicao-rapida), background-color var(--transicao-cor);
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
@@ -531,6 +580,42 @@ input:focus, select:focus, textarea:focus {
   background-color: #0b1c26;
 }
 
+/* Tabela Online do Administrador */
+.admin-online-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.admin-online-toolbar .texto-nen {
+  margin-bottom: 0;
+}
+
+.online-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  background: rgba(34, 197, 94, 0.16);
+  border: 1px solid rgba(34, 197, 94, 0.55);
+  color: #86efac;
+}
+
+.online-badge::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 8px #22c55e;
+}
+
 /* Nota de Atualizações do Site */
 .site-release-notes-banner {
   margin: 0 auto 14px;
@@ -541,6 +626,7 @@ input:focus, select:focus, textarea:focus {
   background: linear-gradient(135deg, rgba(16, 44, 58, 0.98) 0%, rgba(11, 28, 38, 0.99) 100%);
   color: var(--texto-principal);
   box-shadow: 0 10px 24px rgba(2, 10, 15, 0.45);
+  transition: background var(--transicao-cor), border-color var(--transicao-cor);
 }
 
 .site-release-notes-banner[hidden] {
@@ -608,7 +694,7 @@ input:focus, select:focus, textarea:focus {
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.2s ease, border-color 0.2s ease;
+  transition: background-color var(--transicao-rapida), border-color var(--transicao-rapida);
 }
 
 .btn-senha-vis:hover {
@@ -633,6 +719,7 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.38);
   white-space: pre-wrap;
   word-break: break-word;
+  transition: background var(--transicao-cor), border-color var(--transicao-cor);
 }
 
 .status-banner[hidden] {
@@ -723,7 +810,7 @@ input:focus, select:focus, textarea:focus {
   font-weight: 600;
   cursor: pointer;
   max-width: 100%;
-  transition: background-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
+  transition: background var(--transicao-cor), background-color var(--transicao-cor), border-color var(--transicao-cor), transform var(--transicao-rapida), box-shadow var(--transicao-rapida);
 }
 
 .btn-arkan:hover {
@@ -771,6 +858,7 @@ input:focus, select:focus, textarea:focus {
   gap: 6px;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.36);
   min-width: 0;
+  transition: background var(--transicao-cor), border-color var(--transicao-cor);
 }
 
 .campo-box label {
@@ -949,7 +1037,6 @@ input:focus, select:focus, textarea:focus {
   fill: #0b1c26;
   stroke: rgba(140, 224, 240, 0.35);
   stroke-width: 2;
-  transition: fill 0.2s ease, stroke 0.2s ease, stroke-width 0.2s ease;
 }
 
 .nen-node-nome {
@@ -1095,6 +1182,8 @@ input:focus, select:focus, textarea:focus {
 .tabela-ficha td {
   padding: 5px 5px;
   border: 1px solid rgba(140, 224, 240, 0.08);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .tabela-ficha tbody tr:hover td {
@@ -1185,7 +1274,7 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   border-radius: 8px;
 }
 
-/* Equipamentos e Habilidades (Hatsu) — Layout equilibrado e sem espaços mortos */
+/* Equipamentos e Habilidades (Hatsu) */
 .grid-equip-hab {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
@@ -1261,7 +1350,6 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   text-align: center;
 }
 
-/* Tabela de Equipamentos compacta e sem estourar */
 .grid-equip-hab .tabela-scroll {
   max-height: 340px;
   overflow-y: auto;
@@ -1280,7 +1368,6 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   font-size: clamp(0.74rem, 1.95vw, 0.83rem);
 }
 
-/* Proficiências com altura confortável sem deixar vazio exagerado */
 .grid-equip-hab textarea {
   min-height: 120px;
   font-size: clamp(0.8rem, 2.1vw, 0.88rem);
@@ -1317,7 +1404,6 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   justify-content: space-between;
   gap: 10px;
   min-width: 0;
-  transition: border-color 0.2s ease, transform 0.15s ease;
 }
 
 .hab-item-card:hover {
@@ -1486,7 +1572,6 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   font-size: 0.9rem;
   color: var(--texto-principal);
   box-shadow: var(--sombra-card), 0 0 24px rgba(0, 0, 0, 0.35);
-  transition: border-color 0.25s ease, box-shadow 0.25s ease, background 0.25s ease;
 }
 
 .rodape-topo {
@@ -1559,7 +1644,6 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   font-size: 0.8rem;
   font-weight: 700;
   cursor: pointer;
-  transition: transform 0.15s ease, background-color 0.2s ease, border-color 0.2s ease;
 }
 
 .rodape-btn-detalhes:hover {
@@ -1585,6 +1669,45 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
 
 .rodape.rodape-destacado {
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--nen-borda);
+}
+
+/* Modal de Suporte */
+.suporte-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 160;
+  background: rgba(3, 10, 15, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  transition: opacity var(--transicao-rapida);
+}
+
+.suporte-modal[hidden] {
+  display: none !important;
+}
+
+.suporte-modal-box {
+  width: 100%;
+  max-width: 560px;
+  background: linear-gradient(180deg, rgba(18, 42, 54, 0.99) 0%, rgba(10, 24, 33, 0.99) 100%);
+  border: 1px solid var(--nen-borda);
+  border-top: 4px solid var(--nen-primaria);
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.78);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.suporte-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
 }
 
 /* Banner LGPD */
@@ -1632,8 +1755,10 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   .topo,
   #login-firebase,
   #admin-uid-bar,
+  #admin-online-section,
   #player-admin-notice-banner,
   #site-release-notes-banner,
+  #suporte-modal,
   .lgpd-banner,
   .rodape-btn-detalhes,
   .hab-form-grid,
