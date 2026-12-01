@@ -2,8 +2,8 @@
    Ordem de Arkan - Ficha de Agente (script.js)
    Segurança front-end (XSS, Prototype Pollution, validação de faixa/tipo,
    anti-spam de escrita, higiene de sessão, isTrusted guard e console guard)
-   + Firebase Authentication & Cloud Firestore + Sessão Offline/Local temporária
-   + Múltiplas Fichas por Conta (slots na mesma conta do Firebase)
+   + Firebase Authentication & Cloud Firestore + Sessão por Guia (sessionPersistence)
+   + Sessão Offline/Local temporária + Múltiplas Fichas por Conta
    + Hexágono Visual Interativo de Nen (100%, 80%, 60%, 40%)
    + Catálogo de Habilidades (Hatsu) e Princípios com gasto automático de PE
    + Cálculo Automático de Status (Vida, PE, Sanidade, Defesa) com edição manual
@@ -37,14 +37,12 @@ const STORAGE_KEYS = Object.freeze({
   SUPPORT_TICKETS: "ordem_de_arkan_support_tickets_v1"
 });
 
-/* Nota de atualização em linguagem humana (visível para todos, incluindo Admin).
-   Ao alterar o "version" quando lançar uma nova atualização, a nota volta a aparecer
-   para quem dispensou a versão anterior. */
 const SITE_RELEASE_NOTE = Object.freeze({
   version: "2026-11-30-00h-novas-funcoes",
   title: "Novidades da Atualização",
   subtitle: "Novembro de 2026",
   items: Object.freeze([
+    "Sessão de login isolada por guia para evitar que uma aba puxe a conta da outra.",
     "Mensagens do administrador em tempo real sem precisar recarregar a página.",
     "Nova opção 'Falar com o Suporte' com registro de mensagem e resumo de diagnóstico.",
     "Tabela de usuários online no momento e caixa de chamados de suporte (concluir/excluir) para o administrador."
@@ -498,7 +496,7 @@ function buildSupportDiagnosticSummary() {
 
 function persistSupportTicketsLocal() {
   try {
-    localStorage.setItem(STORAGE_KEYS.SUPPORT_TICKETS, JSON.stringify(state.supportTickets.slice(0, 15)));
+    sessionStorage.setItem(STORAGE_KEYS.SUPPORT_TICKETS, JSON.stringify(state.supportTickets.slice(0, 15)));
   } catch {
     // Ignora falha de storage
   }
@@ -506,7 +504,7 @@ function persistSupportTicketsLocal() {
 
 function loadSupportTicketsLocal() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.SUPPORT_TICKETS);
+    const raw = sessionStorage.getItem(STORAGE_KEYS.SUPPORT_TICKETS);
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -1202,7 +1200,7 @@ function updateAdminOnlineSectionVisibility() {
    -------------------------------------------------------------------------- */
 function isCurrentReleaseNoteDismissed() {
   try {
-    const savedVer = localStorage.getItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE) || "";
+    const savedVer = sessionStorage.getItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE) || "";
     return savedVer === SITE_RELEASE_NOTE.version;
   } catch {
     return false;
@@ -1211,7 +1209,7 @@ function isCurrentReleaseNoteDismissed() {
 
 function dismissCurrentReleaseNote() {
   try {
-    localStorage.setItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE, SITE_RELEASE_NOTE.version);
+    sessionStorage.setItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE, SITE_RELEASE_NOTE.version);
   } catch {
     // Ignora falha de armazenamento
   }
@@ -3705,7 +3703,7 @@ function setEntradaStatus(message) {
 function hasCookieConsent() {
   if (state.cookieConsentAccepted) return true;
   try {
-    const accepted = localStorage.getItem(STORAGE_KEYS.COOKIE_CONSENT) === "accepted";
+    const accepted = sessionStorage.getItem(STORAGE_KEYS.COOKIE_CONSENT) === "accepted";
     if (accepted) state.cookieConsentAccepted = true;
     return accepted;
   } catch {
@@ -3727,7 +3725,7 @@ function setLgpdBannerVisibility(shouldHide) {
 function aceitarLgpdBanner() {
   state.cookieConsentAccepted = true;
   try {
-    localStorage.setItem(STORAGE_KEYS.COOKIE_CONSENT, "accepted");
+    sessionStorage.setItem(STORAGE_KEYS.COOKIE_CONSENT, "accepted");
   } catch {
     // Mantém o aceite em memória
   }
@@ -4226,15 +4224,15 @@ function saveLocalData(data) {
   try {
     const serialized = JSON.stringify(data);
     if (serialized.length > 500000) return;
-    localStorage.setItem(STORAGE_KEYS.LOCAL_SHEET, serialized);
+    sessionStorage.setItem(STORAGE_KEYS.LOCAL_SHEET, serialized);
   } catch (err) {
-    console.warn("Não foi possível salvar localmente:", err);
+    console.warn("Não foi possível salvar na sessão da guia:", err);
   }
 }
 
 function loadLocalData() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.LOCAL_SHEET);
+    const raw = sessionStorage.getItem(STORAGE_KEYS.LOCAL_SHEET);
     if (!raw || raw.length > 500000) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || !parsed.fields || typeof parsed.fields !== "object") {
@@ -4248,14 +4246,14 @@ function loadLocalData() {
 
 function clearLocalData() {
   try {
-    localStorage.removeItem(STORAGE_KEYS.LOCAL_SHEET);
+    sessionStorage.removeItem(STORAGE_KEYS.LOCAL_SHEET);
   } catch {
     // Ignora falha
   }
 }
 
 /* --------------------------------------------------------------------------
-   Firebase Authentication + Cloud Firestore
+   Firebase Authentication + Cloud Firestore (Sessão Isolada por Guia)
    -------------------------------------------------------------------------- */
 function hasValidFirebaseConfig(cfg) {
   if (!cfg || typeof cfg !== "object") return false;
@@ -4343,7 +4341,20 @@ async function initFirebase() {
     ]);
 
     const app = initializeApp(FIREBASE_CONFIG);
-    state.auth = authMod.getAuth(app);
+    const auth = authMod.getAuth(app);
+
+    if (typeof authMod.setPersistence === "function" && authMod.browserSessionPersistence) {
+      try {
+        await authMod.setPersistence(auth, authMod.browserSessionPersistence);
+      } catch {
+        // Fallback para persistência em memória se sessionStorage estiver bloqueado
+        if (authMod.inMemoryPersistence) {
+          await authMod.setPersistence(auth, authMod.inMemoryPersistence).catch(() => {});
+        }
+      }
+    }
+
+    state.auth = auth;
     state.db = firestoreMod.getFirestore(app);
     state.firebaseModules = Object.freeze({ authMod, firestoreMod });
     state.firebaseReady = true;
@@ -4402,7 +4413,7 @@ async function initFirebase() {
 }
 
 /* --------------------------------------------------------------------------
-   Persistência no Cloud Firestore + LocalStorage
+   Persistência no Cloud Firestore + SessionStorage da Guia
    -------------------------------------------------------------------------- */
 async function loadFromFirestore(uidToLoad, isRemoteTarget = false) {
   const targetUid = sanitizeTargetUid(uidToLoad);
@@ -4503,7 +4514,7 @@ async function persistSheet(forceImmediate = false) {
     state.lastSavedSnapshot = snapshot;
     captureBaselineFields(payload.fields);
     if (forceImmediate) {
-      setStatusBanner("Salvo localmente no navegador (nuvem indisponível).", "warning");
+      setStatusBanner("Salvo localmente nesta aba (nuvem indisponível).", "warning");
     }
     return;
   }
