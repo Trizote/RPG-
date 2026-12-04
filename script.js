@@ -2,7 +2,8 @@
    Ordem de Arkan - Ficha de Agente (script.js)
    Segurança front-end (XSS, Prototype Pollution, validação de faixa/tipo,
    anti-spam de escrita, higiene de sessão, isTrusted guard e console guard)
-   + Firebase Authentication & Cloud Firestore + Sessão por Guia (sessionPersistence)
+   + Firebase Authentication & Cloud Firestore + Persistência de Sessão Estável
+   + Diagnóstico Detalhado de Erros em Tempo Real (Firebase, Rede e Runtime)
    + Sessão Offline/Local temporária + Múltiplas Fichas por Conta
    + Hexágono Visual Interativo de Nen (100%, 80%, 60%, 40%)
    + Catálogo de Habilidades (Hatsu) e Princípios com gasto automático de PE
@@ -38,14 +39,14 @@ const STORAGE_KEYS = Object.freeze({
 });
 
 const SITE_RELEASE_NOTE = Object.freeze({
-  version: "2026-11-30-00h-novas-funcoes",
+  version: "2026-12-03-fix-save-diagnostico",
   title: "Novidades da Atualização",
-  subtitle: "Novembro de 2026",
+  subtitle: "Dezembro de 2026",
   items: Object.freeze([
-    "Sessão de login isolada por guia para evitar que uma aba puxe a conta da outra.",
+    "Correção na verificação inicial de login e persistência de sessão para garantir salvamento na nuvem.",
+    "Novo painel de diagnóstico detalhado de erros (código Firebase, UID, rede e falhas internas).",
     "Mensagens do administrador em tempo real sem precisar recarregar a página.",
-    "Nova opção 'Falar com o Suporte' com registro de mensagem e resumo de diagnóstico.",
-    "Tabela de usuários online no momento e caixa de chamados de suporte (concluir/excluir) para o administrador."
+    "Canal de Suporte e caixa de chamados (concluir/excluir) para o administrador."
   ])
 });
 
@@ -250,6 +251,7 @@ const state = {
   lastSavedSnapshot: "",
   baselineFields: createSafeRecord(),
   lastCloudWriteAt: 0,
+  lastErrorLog: [],
   adminTargetUid: "",
   adminRecentUids: [],
   adminReadOnly: false,
@@ -387,6 +389,187 @@ function initConsoleSecurityGuard() {
 }
 
 /* --------------------------------------------------------------------------
+   Sistema de Diagnóstico e Exibição Detalhada de Erros (Firebase / JS / Rede)
+   -------------------------------------------------------------------------- */
+function extractErrorDetails(err) {
+  if (!err) {
+    return { code: "unknown", message: "Erro desconhecido sem detalhes." };
+  }
+  if (typeof err === "string") {
+    return { code: "error", message: sanitizeSingleLine(err, 300) };
+  }
+  const code = typeof err.code === "string" && err.code.trim()
+    ? sanitizeSingleLine(err.code, 80)
+    : (typeof err.name === "string" && err.name.trim() ? sanitizeSingleLine(err.name, 80) : "runtime-error");
+  const message = typeof err.message === "string" && err.message.trim()
+    ? sanitizeSingleLine(err.message, 320)
+    : "Falha sem mensagem descritiva.";
+  return { code, message };
+}
+
+function formatDetailedErrorMessage(contextLabel, err, extraMeta = "") {
+  const { code, message } = extractErrorDetails(err);
+  const uidInfo = state.user?.uid ? `UID: ${state.user.uid}` : "Sem usuário autenticado";
+
+  let friendlyHint = "";
+  if (navigator.onLine === false || code === "offline-browser") {
+    friendlyHint = "Sem conexão com a internet no navegador.";
+  } else if (code === "permission-denied" || code === "firestore/permission-denied") {
+    friendlyHint = "Permissão negada nas regras do Firestore (verifique regras, UID ou tamanho/campos do documento).";
+  } else if (code === "unauthenticated" || code === "firestore/unauthenticated") {
+    friendlyHint = "Sessão expirada ou usuário não autenticado no Firebase.";
+  } else if (code === "unavailable" || code === "deadline-exceeded") {
+    friendlyHint = "Servidor do Firestore temporariamente indisponível ou tempo esgotado.";
+  } else if (code === "invalid-argument" || code === "resource-exhausted") {
+    friendlyHint = "Dados inválidos ou tamanho do documento excedeu o limite permitido.";
+  } else if (code === "failed-precondition") {
+    friendlyHint = "Pré-condição pendente no Firestore.";
+  } else if (code.startsWith("auth/")) {
+    friendlyHint = mapFirebaseAuthError(err);
+  } else {
+    friendlyHint = "Falha durante a operação.";
+  }
+
+  const parts = [
+    `[${contextLabel}] ${friendlyHint}`,
+    `Código: ${code}`,
+    `Detalhe: ${message}`,
+    uidInfo
+  ];
+  if (extraMeta) {
+    parts.push(sanitizeSingleLine(extraMeta, 140));
+  }
+  return parts.join(" | ");
+}
+
+function ensureErrorDiagnosticBox() {
+  if (document.getElementById("debug-error-box")) return;
+  const statusBanner = document.getElementById("status-banner");
+  const mainEl = document.querySelector("main.container");
+  const parent = statusBanner && statusBanner.parentNode ? statusBanner.parentNode : mainEl;
+  if (!parent) return;
+
+  const box = document.createElement("div");
+  box.id = "debug-error-box";
+  box.hidden = true;
+  box.setAttribute("role", "alert");
+  box.style.cssText = [
+    "margin: 8px 0 14px",
+    "padding: 12px 14px",
+    "border-radius: 10px",
+    "border: 1px solid rgba(255, 107, 107, 0.75)",
+    "background: rgba(54, 18, 24, 0.96)",
+    "color: #ffd6d6",
+    "font-size: 12.5px",
+    "line-height: 1.45"
+  ].join(";");
+
+  const header = document.createElement("div");
+  header.style.cssText = "display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px;";
+
+  const title = document.createElement("strong");
+  title.textContent = "Registro Técnico de Erros Detectados";
+  title.style.color = "#ff8a80";
+
+  const actions = document.createElement("div");
+  actions.style.cssText = "display: flex; gap: 6px;";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.textContent = "Copiar erros";
+  copyBtn.style.cssText = "padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.28); background: rgba(0,0,0,0.3); color: #fff; font-size: 11px; cursor: pointer;";
+  copyBtn.addEventListener("click", async () => {
+    const text = state.lastErrorLog.join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      copyBtn.textContent = "Copiado!";
+      setTimeout(() => { copyBtn.textContent = "Copiar erros"; }, 1800);
+    } catch {
+      // Ignora se bloqueado
+    }
+  });
+
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.textContent = "Limpar";
+  clearBtn.style.cssText = "padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.28); background: transparent; color: #ffd6d6; font-size: 11px; cursor: pointer;";
+  clearBtn.addEventListener("click", () => {
+    state.lastErrorLog = [];
+    box.hidden = true;
+  });
+
+  actions.appendChild(copyBtn);
+  actions.appendChild(clearBtn);
+  header.appendChild(title);
+  header.appendChild(actions);
+
+  const list = document.createElement("ul");
+  list.id = "debug-error-list";
+  list.style.cssText = "margin: 0; padding-left: 18px; word-break: break-word; font-family: monospace; font-size: 11.5px;";
+
+  box.appendChild(header);
+  box.appendChild(list);
+
+  if (statusBanner && statusBanner.parentNode === parent) {
+    parent.insertBefore(box, statusBanner.nextSibling);
+  } else {
+    parent.prepend(box);
+  }
+}
+
+function recordTechnicalError(contextLabel, err, extraMeta = "") {
+  const formatted = formatDetailedErrorMessage(contextLabel, err, extraMeta);
+  const timeStr = new Date().toLocaleTimeString("pt-BR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+  const entry = `[${timeStr}] ${formatted}`;
+
+  try {
+    console.error("[Ordem de Arkan - Erro]", entry, err);
+  } catch {
+    // Ignora
+  }
+
+  state.lastErrorLog = [entry, ...state.lastErrorLog].slice(0, 12);
+
+  ensureErrorDiagnosticBox();
+  const box = document.getElementById("debug-error-box");
+  const list = document.getElementById("debug-error-list");
+  if (box && list) {
+    list.innerHTML = "";
+    state.lastErrorLog.forEach((line) => {
+      const li = document.createElement("li");
+      li.textContent = line;
+      li.style.marginBottom = "4px";
+      list.appendChild(li);
+    });
+    box.hidden = false;
+  }
+
+  return formatted;
+}
+
+function initGlobalErrorHandlers() {
+  window.addEventListener("error", (event) => {
+    const errObj = event.error || {
+      code: "window-error",
+      message: `${event.message || "Erro de script"} (${event.filename || "arquivo"}:${event.lineno || 0})`
+    };
+    const msg = recordTechnicalError("Erro de Script", errObj);
+    setStatusBanner(msg, "error");
+    setEntradaStatus(msg);
+  });
+
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason || { code: "unhandled-promise", message: "Promessa rejeitada sem tratamento." };
+    const msg = recordTechnicalError("Erro Assíncrono", reason);
+    setStatusBanner(msg, "error");
+  });
+}
+
+/* --------------------------------------------------------------------------
    Fila Serializada de Escrita por UID (Evita Condição de Corrida)
    -------------------------------------------------------------------------- */
 function enqueueFirestoreWrite(uid, taskFn) {
@@ -411,7 +594,7 @@ function enqueueFirestoreWrite(uid, taskFn) {
 async function patchDocumentFieldsSafe(targetUid, mutateFieldsFn, deleteKeys = []) {
   const cleanUid = sanitizeTargetUid(targetUid);
   if (!cleanUid || !state.firebaseReady || !state.db || !state.firebaseModules) {
-    throw new Error("Firestore unavailable");
+    throw Object.assign(new Error("Firestore indisponível ou UID inválido."), { code: "firestore-unavailable" });
   }
 
   return enqueueFirestoreWrite(cleanUid, async () => {
@@ -453,7 +636,7 @@ function normalizeTicketStatus(rawStatus) {
 function setSupportStatus(message, type = "info") {
   const el = document.getElementById("suporte-status");
   if (!el) return;
-  const clean = sanitizeSingleLine(message, 240);
+  const clean = sanitizeSingleLine(message, 280);
   el.textContent = clean;
   el.dataset.statusType = type;
   el.hidden = !clean;
@@ -483,6 +666,7 @@ function buildSupportDiagnosticSummary() {
   const uidLabel = state.user && state.user.uid ? state.user.uid : "N/A";
   const agentName = sanitizeSingleLine(document.getElementById("nome")?.value || "Sem nome", 60);
   const nenLabel = state.nenCategory ? (NEN_LABELS[state.nenCategory] || state.nenCategory) : "Nenhuma";
+  const lastErrors = state.lastErrorLog.length ? `\nÚltimos erros:\n${state.lastErrorLog.slice(0, 3).join("\n")}` : "";
 
   return [
     `[Ordem de Arkan · Suporte]`,
@@ -490,7 +674,7 @@ function buildSupportDiagnosticSummary() {
     `Modo: ${modeLabel}`,
     `UID: ${uidLabel}`,
     `Agente: ${agentName} | Nen: ${nenLabel} | Seção: ${state.activeSectionId}`,
-    `Mensagem: ${message || "(sem descrição preenchida)"}`
+    `Mensagem: ${message || "(sem descrição preenchida)"}${lastErrors}`
   ].join("\n");
 }
 
@@ -584,8 +768,10 @@ async function handleSupportFormSubmit(event) {
         if (isCurrentUserAdmin()) {
           await refreshAdminSupportInbox();
         }
-      } catch {
-        // Mantém registro local mesmo se houver falha de rede
+      } catch (err) {
+        const errMsg = recordTechnicalError("Suporte Firestore", err);
+        setSupportStatus(`Salvo localmente, mas falhou na nuvem: ${errMsg}`, "warning");
+        return;
       }
     }
 
@@ -680,7 +866,7 @@ async function sendPresenceHeartbeat() {
       nextFields[PRESENCE_FIELD_KEY] = presenceStr;
     });
   } catch {
-    // Falha silenciosa de heartbeat
+    // Heartbeat silencioso para não poluir caso usuário ainda não tenha criado documento
   }
 }
 
@@ -805,9 +991,10 @@ async function refreshAdminOnlineUsersTable() {
 
     onlineList.sort((a, b) => b.lastSeen - a.lastSeen);
     renderOnlineUsersTable(onlineList);
-  } catch {
+  } catch (err) {
+    const msg = recordTechnicalError("Listar Online (Admin)", err);
     if (summaryEl) {
-      summaryEl.textContent = "Não foi possível carregar a lista de usuários online no momento.";
+      summaryEl.textContent = msg;
     }
   }
 }
@@ -920,13 +1107,8 @@ async function handleAdminToggleSupportTicketStatus(ticket) {
     );
     await refreshAdminSupportInbox();
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
-    setStatusBanner(
-      code === "permission-denied"
-        ? "Permissão negada no Firestore ao atualizar o status do chamado."
-        : "Erro ao atualizar o status do chamado.",
-      "error"
-    );
+    const msg = recordTechnicalError("Atualizar Chamado Suporte", err);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -974,13 +1156,8 @@ async function handleAdminDeleteSupportTicket(ticket) {
     setStatusBanner("Chamado de suporte excluído com sucesso.", "success");
     await refreshAdminSupportInbox();
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
-    setStatusBanner(
-      code === "permission-denied"
-        ? "Permissão negada no Firestore ao excluir o chamado."
-        : "Erro ao excluir o chamado de suporte.",
-      "error"
-    );
+    const msg = recordTechnicalError("Excluir Chamado Suporte", err);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -1173,9 +1350,10 @@ async function refreshAdminSupportInbox() {
       return String(b.createdAt).localeCompare(String(a.createdAt));
     });
     renderAdminSupportInbox(allTickets.slice(0, 40));
-  } catch {
+  } catch (err) {
+    const msg = recordTechnicalError("Buscar Chamados (Admin)", err);
     if (summary) {
-      summary.textContent = "Não foi possível carregar os chamados de suporte agora.";
+      summary.textContent = msg;
     }
   }
 }
@@ -1635,8 +1813,9 @@ function handleUserExportJson() {
     a.remove();
     URL.revokeObjectURL(url);
     setStatusBanner("Arquivo JSON da ficha baixado com sucesso.", "success");
-  } catch {
-    setStatusBanner("Não foi possível baixar o arquivo JSON neste navegador.", "error");
+  } catch (err) {
+    const msg = recordTechnicalError("Exportar JSON", err);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -1677,8 +1856,9 @@ function handleUserImportJsonFile(event) {
       saveCurrentFormIntoActiveSlotMemory();
       setStatusBanner("Ficha anterior substituída e novos dados importados com sucesso.", "success");
       await persistSheet(true);
-    } catch {
-      setStatusBanner("Erro ao ler o arquivo JSON selecionado.", "error");
+    } catch (err) {
+      const msg = recordTechnicalError("Importar JSON", err);
+      setStatusBanner(msg, "error");
     } finally {
       fileInput.value = "";
     }
@@ -2092,8 +2272,8 @@ function startNoticeRealtimeListener(targetUid) {
         }
       }
     },
-    () => {
-      // Falha silenciosa do listener em tempo real
+    (err) => {
+      recordTechnicalError("Listener Tempo Real (onSnapshot)", err, `UID alvo: ${cleanUid}`);
     }
   );
 }
@@ -3221,8 +3401,9 @@ async function handleAdminImportJson(rawJsonText) {
     saveCurrentFormIntoActiveSlotMemory();
     appendAdminLog(`JSON importado e ficha substituída para UID ${getActiveTargetUid()}`);
     await persistSheet(true);
-  } catch {
-    setStatusBanner("Erro ao ler o JSON colado. Verifique a sintaxe.", "error");
+  } catch (err) {
+    const msg = recordTechnicalError("Importar JSON Admin", err);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -3395,13 +3576,8 @@ async function handleAdminSendNotice(overrideData) {
       "success"
     );
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
-    setStatusBanner(
-      code === "permission-denied"
-        ? "Permissão negada no Firestore ao enviar o recado."
-        : "Erro ao enviar mensagem para o Firestore.",
-      "error"
-    );
+    const msg = recordTechnicalError("Enviar Recado Admin", err, `Destino: ${targetUid}`);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -3472,13 +3648,8 @@ async function handleAdminSendNoticeToAll(overrideData) {
       sentCount > 0 ? "success" : "error"
     );
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
-    setStatusBanner(
-      code === "permission-denied"
-        ? "Permissão negada no Firestore ao enviar mensagem para todos."
-        : "Erro ao enviar mensagem para todos os jogadores.",
-      "error"
-    );
+    const msg = recordTechnicalError("Enviar Recado Global", err);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -3513,8 +3684,9 @@ async function handleAdminClearNotice(event, explicitUidOverride) {
       renderAdminCommandFunctionsBelow();
       appendAdminLog(`Recados removidos de ${cleared} jogador(es)`);
       setStatusBanner(`Recados removidos de ${cleared} jogador(es).`, "success");
-    } catch {
-      setStatusBanner("Erro ao remover recados de todos os jogadores.", "error");
+    } catch (err) {
+      const msg = recordTechnicalError("Remover Recados Globais", err);
+      setStatusBanner(msg, "error");
     }
     return;
   }
@@ -3538,8 +3710,9 @@ async function handleAdminClearNotice(event, explicitUidOverride) {
     renderAdminCommandFunctionsBelow();
     appendAdminLog(`Recado removido do UID ${targetUid}`);
     setStatusBanner(`Recado removido do UID ${targetUid}.`, "success");
-  } catch {
-    setStatusBanner("Erro ao remover o recado no Firestore.", "error");
+  } catch (err) {
+    const msg = recordTechnicalError("Remover Recado Admin", err, `UID: ${targetUid}`);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -3685,7 +3858,7 @@ function syncNenCategoryFromSelect() {
 function setStatusBanner(message, type = "info") {
   const banner = document.getElementById("status-banner");
   if (!banner) return;
-  const cleanMessage = sanitizeSingleLine(message, 260);
+  const cleanMessage = sanitizeSingleLine(message, 420);
   const allowedTypes = ["info", "success", "warning", "error"];
   banner.textContent = cleanMessage;
   banner.dataset.statusType = allowedTypes.includes(type) ? type : "info";
@@ -3695,7 +3868,7 @@ function setStatusBanner(message, type = "info") {
 function setEntradaStatus(message) {
   const statusEl = document.getElementById("entrada-status");
   if (!statusEl) return;
-  const clean = sanitizeSingleLine(message, 220);
+  const clean = sanitizeSingleLine(message, 360);
   statusEl.textContent = clean;
   statusEl.hidden = !clean;
 }
@@ -4253,7 +4426,7 @@ function clearLocalData() {
 }
 
 /* --------------------------------------------------------------------------
-   Firebase Authentication + Cloud Firestore (Sessão Isolada por Guia)
+   Firebase Authentication + Cloud Firestore
    -------------------------------------------------------------------------- */
 function hasValidFirebaseConfig(cfg) {
   if (!cfg || typeof cfg !== "object") return false;
@@ -4282,47 +4455,15 @@ function mapFirebaseAuthError(err) {
     case "auth/too-many-requests":
       return "Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.";
     case "auth/network-request-failed":
-      return "Erro de conexão ou bloqueio no GitHub Pages ao falar com o servidor.";
+      return "Erro de conexão com o servidor de autenticação do Firebase.";
     default:
-      return "Não foi possível autenticar. Confira e-mail, senha e o método E-mail/Senha no Firebase.";
+      return `Falha na autenticação (${code || "erro-desconhecido"}).`;
   }
 }
 
-function formatDatabaseOrHostingError(err) {
-  const code = err && typeof err.code === "string" ? err.code : "";
+async function checkEnvironmentBeforeLogin() {
   if (navigator.onLine === false) {
-    return "Sem conexão com a internet no momento. Verifique sua rede ou use o modo offline/local.";
-  }
-  if (code === "permission-denied") {
-    return "Erro no banco de dados (Firestore): permissão negada pelas regras de segurança.";
-  }
-  if (code === "unavailable" || code === "deadline-exceeded") {
-    return "Erro no banco de dados (Firestore): serviço temporariamente indisponível ou sem resposta.";
-  }
-  if (code === "failed-precondition") {
-    return "Erro no banco de dados (Firestore): pré-condição ou índice pendente no projeto.";
-  }
-  if (code === "auth/network-request-failed") {
-    return "Erro de rede / GitHub Pages ao comunicar com o Firebase.";
-  }
-  return "Não foi possível conectar ao banco de dados ou ao servidor do GitHub Pages ao tentar autenticar.";
-}
-
-async function checkEnvironmentAndFirestoreBeforeLogin() {
-  if (navigator.onLine === false) {
-    throw Object.assign(new Error("Offline"), { code: "offline-browser" });
-  }
-  if (state.db && state.firebaseModules && state.firebaseModules.firestoreMod) {
-    const { doc, getDoc } = state.firebaseModules.firestoreMod;
-    const probeRef = doc(state.db, FIRESTORE_COLLECTION, "__login_check__");
-    try {
-      await getDoc(probeRef);
-    } catch (dbErr) {
-      const dbCode = dbErr && typeof dbErr.code === "string" ? dbErr.code : "";
-      if (dbCode === "unavailable" || dbCode === "deadline-exceeded" || dbCode === "failed-precondition") {
-        throw dbErr;
-      }
-    }
+    throw Object.assign(new Error("Navegador sem conexão com a internet."), { code: "offline-browser" });
   }
 }
 
@@ -4343,13 +4484,16 @@ async function initFirebase() {
     const app = initializeApp(FIREBASE_CONFIG);
     const auth = authMod.getAuth(app);
 
-    if (typeof authMod.setPersistence === "function" && authMod.browserSessionPersistence) {
+    if (typeof authMod.setPersistence === "function") {
       try {
-        await authMod.setPersistence(auth, authMod.browserSessionPersistence);
+        if (authMod.browserLocalPersistence) {
+          await authMod.setPersistence(auth, authMod.browserLocalPersistence);
+        } else if (authMod.browserSessionPersistence) {
+          await authMod.setPersistence(auth, authMod.browserSessionPersistence);
+        }
       } catch {
-        // Fallback para persistência em memória se sessionStorage estiver bloqueado
-        if (authMod.inMemoryPersistence) {
-          await authMod.setPersistence(auth, authMod.inMemoryPersistence).catch(() => {});
+        if (authMod.browserSessionPersistence) {
+          await authMod.setPersistence(auth, authMod.browserSessionPersistence).catch(() => {});
         }
       }
     }
@@ -4408,7 +4552,8 @@ async function initFirebase() {
     });
   } catch (err) {
     state.firebaseReady = false;
-    setEntradaStatus(formatDatabaseOrHostingError(err));
+    const msg = recordTechnicalError("Inicializar Firebase", err);
+    setEntradaStatus(msg);
   }
 }
 
@@ -4460,17 +4605,12 @@ async function loadFromFirestore(uidToLoad, isRemoteTarget = false) {
       }
     }
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
     if (!isRemoteTarget) {
       const localData = loadLocalData();
       if (localData) applySheetData(localData, false);
     }
-    setStatusBanner(
-      code === "permission-denied"
-        ? "Permissão negada no Firestore ao carregar a ficha."
-        : "Não foi possível carregar da nuvem agora. Verifique sua conexão.",
-      "error"
-    );
+    const msg = recordTechnicalError("Carregar Ficha (Firestore)", err, `Alvo: ${targetUid}`);
+    setStatusBanner(msg, "error");
   }
 }
 
@@ -4492,7 +4632,7 @@ async function persistSheet(forceImmediate = false) {
     return;
   }
 
-  if (state.offlineMode || !state.user) {
+  if (state.offlineMode) {
     state.lastSavedSnapshot = snapshot;
     captureBaselineFields(payload.fields);
     if (forceImmediate) {
@@ -4504,7 +4644,25 @@ async function persistSheet(forceImmediate = false) {
     return;
   }
 
+  if (!state.user || !state.user.uid) {
+    const msg = recordTechnicalError(
+      "Salvar Ficha",
+      { code: "auth/no-current-user", message: "Nenhum usuário autenticado no Firebase Auth." }
+    );
+    setStatusBanner(msg, "error");
+    return;
+  }
+
   const targetUid = getActiveTargetUid();
+  if (!targetUid) {
+    const msg = recordTechnicalError(
+      "Salvar Ficha",
+      { code: "invalid-target-uid", message: "UID de destino inválido ou vazio." }
+    );
+    setStatusBanner(msg, "error");
+    return;
+  }
+
   const isRemoteTarget = isCurrentUserAdmin() && targetUid !== state.user.uid;
   if (!isRemoteTarget) {
     saveLocalData(payload);
@@ -4513,8 +4671,12 @@ async function persistSheet(forceImmediate = false) {
   if (!state.firebaseReady || !state.db || !state.firebaseModules) {
     state.lastSavedSnapshot = snapshot;
     captureBaselineFields(payload.fields);
+    const msg = recordTechnicalError(
+      "Salvar Ficha",
+      { code: "firestore/not-initialized", message: "SDK do Firestore ainda não foi inicializado." }
+    );
     if (forceImmediate) {
-      setStatusBanner("Salvo localmente nesta aba (nuvem indisponível).", "warning");
+      setStatusBanner(msg, "error");
     }
     return;
   }
@@ -4532,6 +4694,10 @@ async function persistSheet(forceImmediate = false) {
   }
 
   state.isSaving = true;
+  if (forceImmediate) {
+    setStatusBanner("Salvando ficha na nuvem...", "info");
+  }
+
   try {
     await enqueueFirestoreWrite(targetUid, async () => {
       const { doc, setDoc } = state.firebaseModules.firestoreMod;
@@ -4556,13 +4722,14 @@ async function persistSheet(forceImmediate = false) {
       );
     }
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
-    setStatusBanner(
-      code === "permission-denied"
-        ? "Permissão negada no Firestore ao salvar a ficha."
-        : "Erro ao sincronizar ficha com a nuvem.",
-      "error"
+    const fieldCount = Object.keys(payload.fields || {}).length;
+    const payloadBytes = JSON.stringify(payload).length;
+    const msg = recordTechnicalError(
+      "Salvar Ficha (Firestore)",
+      err,
+      `Alvo: ${targetUid} | Campos: ${fieldCount} | Tamanho: ${payloadBytes} bytes`
     );
+    setStatusBanner(msg, "error");
   } finally {
     state.isSaving = false;
   }
@@ -4620,7 +4787,10 @@ function updateAuthUI() {
     if (loggedInBox) loggedInBox.hidden = false;
     if (offlineBox) offlineBox.hidden = true;
     if (userEmailEl) {
-      renderSafeText(userEmailEl, state.user.email || state.user.uid || "Agente", 120);
+      const label = state.user.email
+        ? `${state.user.email} (UID: ${state.user.uid})`
+        : state.user.uid || "Agente";
+      renderSafeText(userEmailEl, label, 180);
     }
   } else if (state.offlineMode) {
     if (loggedInBox) loggedInBox.hidden = true;
@@ -4670,7 +4840,7 @@ async function handleAuthFormSubmit(event) {
   );
 
   try {
-    await checkEnvironmentAndFirestoreBeforeLogin();
+    await checkEnvironmentBeforeLogin();
     const { signInWithEmailAndPassword, createUserWithEmailAndPassword } =
       state.firebaseModules.authMod;
 
@@ -4680,17 +4850,8 @@ async function handleAuthFormSubmit(event) {
       await signInWithEmailAndPassword(state.auth, email, password);
     }
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
-    if (
-      code === "offline-browser" ||
-      code === "unavailable" ||
-      code === "deadline-exceeded" ||
-      code === "failed-precondition"
-    ) {
-      setEntradaStatus(formatDatabaseOrHostingError(err));
-    } else {
-      setEntradaStatus(mapFirebaseAuthError(err));
-    }
+    const msg = recordTechnicalError("Autenticação Firebase", err);
+    setEntradaStatus(msg);
   } finally {
     if (submitBtn) submitBtn.disabled = false;
   }
@@ -4710,8 +4871,9 @@ async function handleSignOut(event) {
     try {
       await persistSheet(true);
       await state.firebaseModules.authMod.signOut(state.auth);
-    } catch {
-      setStatusBanner("Erro ao encerrar sessão no Firebase.", "error");
+    } catch (err) {
+      const msg = recordTechnicalError("Encerrar Sessão", err);
+      setStatusBanner(msg, "error");
       return;
     }
   }
@@ -4777,13 +4939,8 @@ async function handleConfirmClearSheet(event) {
         setStatusBanner("Ficha excluída da nuvem e zerada com sucesso.", "success");
       }
     } catch (err) {
-      const code = err && typeof err.code === "string" ? err.code : "";
-      setStatusBanner(
-        code === "permission-denied"
-          ? "Permissão negada no Firestore ao excluir a ficha."
-          : "Ficha zerada na tela, mas houve erro ao apagar no Firestore.",
-        "error"
-      );
+      const msg = recordTechnicalError("Excluir Ficha (Firestore)", err, `Alvo: ${targetUid}`);
+      setStatusBanner(msg, "error");
     }
   }
 }
@@ -4820,15 +4977,8 @@ async function handleConfirmDeleteAccount(event) {
     updateScreenAccess();
     setEntradaStatus("Conta e ficha excluídas permanentemente.");
   } catch (err) {
-    const code = err && typeof err.code === "string" ? err.code : "";
-    if (code === "auth/requires-recent-login") {
-      setStatusBanner(
-        "Por segurança, saia e entre novamente antes de excluir sua conta.",
-        "warning"
-      );
-    } else {
-      setStatusBanner("Não foi possível excluir a conta agora.", "error");
-    }
+    const msg = recordTechnicalError("Excluir Conta", err);
+    setStatusBanner(msg, "error");
   } finally {
     state.isDeleting = false;
   }
@@ -5119,6 +5269,7 @@ function bindUIEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  initGlobalErrorHandlers();
   initConsoleSecurityGuard();
   hardenExternalLinks();
   loadSupportTicketsLocal();
