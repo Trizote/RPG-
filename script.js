@@ -13,6 +13,7 @@
    + Loja e Banco da Guilda (Gastar Moedas e catálogo rápido de itens)
    + Nota de Atualizações para todos (incluindo Admin) com dispensa por versão
    + Modo Administrador por UID (exclusivo) + Recado por UID e para Todos (/todos)
+   + Comando /removertodos para limpar avisos de todos os usuários de uma vez
    + Entrega em Tempo Real (onSnapshot) sem recarregar a página + Fila Segura
    + Canal de Suporte + Tabela de Usuários Online + Chamados (Concluir / Excluir)
    Criador: Lucas Ramalho Gavasso Trizote
@@ -97,7 +98,8 @@ const ADMIN_COMMAND_CATALOG = Object.freeze([
   { cmd: "/recado", syntax: "/recado <min> <texto>", desc: "Enviar recado ao UID alvo (até 24h)" },
   { cmd: "/urgente", syntax: "/urgente <min> <texto>", desc: "Enviar recado urgente ao UID alvo" },
   { cmd: "/todos", syntax: "/todos <min> <texto>", desc: "Enviar recado a todos os jogadores" },
-  { cmd: "/remover", syntax: "/remover", desc: "Remover recado ativo do alvo ou de todos" },
+  { cmd: "/remover", syntax: "/remover", desc: "Remover recado ativo do alvo" },
+  { cmd: "/removertodos", syntax: "/removertodos", desc: "Remover recado de todos os usuários de uma vez" },
   { cmd: "/ler", syntax: "/ler [on|off]", desc: "Alternar modo somente leitura" },
   { cmd: "/stats", syntax: "/stats", desc: "Ajustar Nível, Rank e Espaços" },
   { cmd: "/modelo", syntax: "/modelo [iniciante|veterano|elite]", desc: "Clonar modelo base na ficha" },
@@ -2561,9 +2563,18 @@ function syncAdminQuickInputsFromSheet() {
 function resolveCommandNameFromInput(rawInput) {
   const clean = sanitizeSingleLine(String(rawInput ?? ""), 120).trim();
   if (!clean) return "";
-  const firstToken = clean.split(/\s+/)[0].toLowerCase();
+  const tokens = clean.split(/\s+/);
+  const firstToken = tokens[0].toLowerCase();
   const normalizedToken = firstToken.startsWith("/") ? firstToken : `/${firstToken}`;
 
+  if (
+    normalizedToken === "/removertodos" ||
+    normalizedToken === "/remover-todos" ||
+    normalizedToken === "/limpartodos" ||
+    (normalizedToken === "/remover" && (tokens[1] || "").toLowerCase() === "todos")
+  ) {
+    return "/removertodos";
+  }
   if (normalizedToken === "/ajuste" || normalizedToken === "/nv" || normalizedToken === "/rank") {
     return "/stats";
   }
@@ -2739,6 +2750,26 @@ function renderAdminCommandFunctionsBelow() {
     return;
   }
 
+  if (cmd === "/removertodos") {
+    const row = document.createElement("div");
+    row.style.cssText = "display: flex; flex-wrap: wrap; gap: 8px; align-items: center;";
+
+    const clearAllBtn = document.createElement("button");
+    clearAllBtn.type = "button";
+    clearAllBtn.textContent = "Remover aviso de TODOS os usuários agora";
+    clearAllBtn.style.cssText = "padding: 7px 12px; border-radius: 7px; border: 1px solid #c93b4b; background: #7a1f2b; color: #fff; font-weight: 700; font-size: 12px; cursor: pointer;";
+    clearAllBtn.addEventListener("click", () => handleAdminClearNoticeFromAll());
+
+    const desc = document.createElement("span");
+    desc.textContent = "Limpa imediatamente o recado ativo em todas as contas de jogadores registradas.";
+    desc.style.cssText = "font-size: 12px; color: #d6dee6;";
+
+    row.appendChild(clearAllBtn);
+    row.appendChild(desc);
+    box.appendChild(row);
+    return;
+  }
+
   if (cmd === "/recado" || cmd === "/urgente" || cmd === "/todos" || cmd === "/remover") {
     const targetRow = document.createElement("div");
     targetRow.style.cssText = "display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px;";
@@ -2845,12 +2876,19 @@ function renderAdminCommandFunctionsBelow() {
     clearBtn.style.cssText = "padding: 7px 11px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.25); background: transparent; color: #e4e4ec; font-size: 12px; cursor: pointer;";
     clearBtn.addEventListener("click", () => handleAdminClearNotice(undefined, targetUidInput.value));
 
+    const clearAllBtn = document.createElement("button");
+    clearAllBtn.type = "button";
+    clearAllBtn.textContent = "Remover de TODOS";
+    clearAllBtn.style.cssText = "padding: 7px 11px; border-radius: 7px; border: 1px solid #c93b4b; background: #7a1f2b; color: #fff; font-weight: 700; font-size: 12px; cursor: pointer;";
+    clearAllBtn.addEventListener("click", () => handleAdminClearNoticeFromAll());
+
     row.appendChild(msgInput);
     row.appendChild(prioSelect);
     row.appendChild(durSelect);
     row.appendChild(sendSingleBtn);
     row.appendChild(sendAllBtn);
     row.appendChild(clearBtn);
+    row.appendChild(clearAllBtn);
     box.appendChild(row);
 
     const preview = document.createElement("div");
@@ -3158,7 +3196,7 @@ function ensureAdminBarElement() {
   const promptInput = document.createElement("input");
   promptInput.type = "text";
   promptInput.id = "admin-prompt-input";
-  promptInput.placeholder = "Digite um comando (ex: /uid, /recado 30 Oi, /todos 60 Aviso, /ler, /stats, /modelo)...";
+  promptInput.placeholder = "Digite um comando (ex: /uid, /recado 30 Oi, /todos 60 Aviso, /removertodos, /ler)...";
   promptInput.autocomplete = "off";
   promptInput.spellcheck = false;
   promptInput.setAttribute("aria-label", "Prompt de comando do administrador");
@@ -3240,9 +3278,15 @@ async function handleAdminPromptSubmit(event) {
 
   const parts = raw.split(/\s+/);
   const rawFirst = parts[0].toLowerCase();
-  const cmd = resolveCommandNameFromInput(parts[0]);
+  const cmd = resolveCommandNameFromInput(raw);
   state.adminActiveCommand = cmd;
   renderActiveCommandsStrip();
+
+  if (cmd === "/removertodos") {
+    await handleAdminClearNoticeFromAll();
+    renderAdminCommandFunctionsBelow();
+    return;
+  }
 
   if (cmd === "/uid" && parts[1]) {
     state.adminDraftUid = parts[1];
@@ -3653,6 +3697,64 @@ async function handleAdminSendNoticeToAll(overrideData) {
   }
 }
 
+async function handleAdminClearNoticeFromAll() {
+  if (!isCurrentUserAdmin() || !state.firebaseReady || !state.db || !state.firebaseModules) {
+    setStatusBanner("Apenas o admin conectado ao Firebase pode remover recados de todos.", "error");
+    return;
+  }
+
+  const { collection, getDocs } = state.firebaseModules.firestoreMod;
+
+  try {
+    const uidSet = new Set();
+    const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
+    snapAll.forEach((docSnap) => {
+      const cleanId = sanitizeTargetUid(docSnap.id);
+      if (cleanId && cleanId !== ADMIN_UID && !cleanId.startsWith("__")) {
+        uidSet.add(cleanId);
+      }
+    });
+
+    (state.adminRecentUids || []).forEach((recentId) => {
+      const cleanId = sanitizeTargetUid(recentId);
+      if (cleanId && cleanId !== ADMIN_UID) {
+        uidSet.add(cleanId);
+      }
+    });
+
+    const targetList = Array.from(uidSet);
+    if (!targetList.length) {
+      setStatusBanner("Nenhum usuário encontrado para remover recados.", "info");
+      return;
+    }
+
+    const results = await Promise.allSettled(
+      targetList.map((cleanId) => patchDocumentFieldsSafe(cleanId, null, [ADMIN_NOTICE_FIELD_KEY]))
+    );
+    const cleared = results.filter((r) => r.status === "fulfilled").length;
+
+    state.lastCloudWriteAt = Date.now();
+    const activeUid = getActiveTargetUid();
+    if (activeUid && targetList.includes(activeUid)) {
+      state.activeNotice = null;
+      scheduleNoticeExpiryCheck();
+      renderPlayerNoticeBanner();
+    }
+
+    renderAdminCommandFunctionsBelow();
+    appendAdminLog(`Recados removidos de ${cleared} usuário(es) (/removertodos)`);
+    setStatusBanner(
+      cleared === targetList.length
+        ? `Recados removidos de todos os ${cleared} usuário(es).`
+        : `Recados removidos de ${cleared} de ${targetList.length} usuário(es).`,
+      cleared > 0 ? "success" : "warning"
+    );
+  } catch (err) {
+    const msg = recordTechnicalError("Remover Recados de Todos", err);
+    setStatusBanner(msg, "error");
+  }
+}
+
 async function handleAdminClearNotice(event, explicitUidOverride) {
   if (event && event.isTrusted === false) return;
   if (!isCurrentUserAdmin() || !state.firebaseReady || !state.db || !state.firebaseModules) return;
@@ -3662,32 +3764,7 @@ async function handleAdminClearNotice(event, explicitUidOverride) {
     : (state.adminDraftUid || state.adminTargetUid || state.user.uid);
 
   if (String(rawUid || "").trim().toLowerCase() === "todos") {
-    const { collection, getDocs } = state.firebaseModules.firestoreMod;
-    try {
-      const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
-      const targetList = [];
-      snapAll.forEach((docSnap) => {
-        const cleanId = sanitizeTargetUid(docSnap.id);
-        if (cleanId && cleanId !== ADMIN_UID && !cleanId.startsWith("__")) {
-          targetList.push(cleanId);
-        }
-      });
-
-      const results = await Promise.allSettled(
-        targetList.map((cleanId) => patchDocumentFieldsSafe(cleanId, null, [ADMIN_NOTICE_FIELD_KEY]))
-      );
-      const cleared = results.filter((r) => r.status === "fulfilled").length;
-
-      state.activeNotice = null;
-      scheduleNoticeExpiryCheck();
-      renderPlayerNoticeBanner();
-      renderAdminCommandFunctionsBelow();
-      appendAdminLog(`Recados removidos de ${cleared} jogador(es)`);
-      setStatusBanner(`Recados removidos de ${cleared} jogador(es).`, "success");
-    } catch (err) {
-      const msg = recordTechnicalError("Remover Recados Globais", err);
-      setStatusBanner(msg, "error");
-    }
+    await handleAdminClearNoticeFromAll();
     return;
   }
 
