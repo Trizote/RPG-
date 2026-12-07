@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://www.gstatic.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';"
+    content="default-src 'self'; script-src 'self' https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://www.gstatic.com https://ntfy.sh; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';"
   >
   <title>Ordem de Arkan - Ficha de Agente</title>
   <link rel="stylesheet" href="style.css">
@@ -1153,6 +1153,12 @@
             <button type="button" id="btn-copiar-suporte" class="btn-arkan btn-roxo">Copiar Mensagem + Diagnóstico</button>
           </div>
         </form>
+
+        <!-- Acompanhamento em Tempo Real dos Chamados do Usuário -->
+        <div class="subtitulo-nen">Meus Chamados em Tempo Real</div>
+        <div id="suporte-meus-chamados" class="guilda-loja-lista">
+          <p class="texto-nen">Nenhum chamado aberto ainda.</p>
+        </div>
       </div>
     </div>
 

@@ -616,6 +616,60 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 0 8px #22c55e;
 }
 
+/* Status e Cronômetros de Chamados em Tempo Real */
+.chamado-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 800;
+  margin-right: 6px;
+  text-transform: uppercase;
+}
+
+.chamado-status-open {
+  background: rgba(244, 201, 93, 0.16);
+  border: 1px solid rgba(244, 201, 93, 0.65);
+  color: #fde047;
+}
+
+.chamado-status-waiting {
+  background: rgba(249, 115, 22, 0.18);
+  border: 1px solid rgba(251, 146, 60, 0.72);
+  color: #fdba74;
+}
+
+.chamado-status-running {
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.72);
+  color: #7dd3fc;
+}
+
+.chamado-status-done {
+  background: rgba(34, 197, 94, 0.16);
+  border: 1px solid rgba(34, 197, 94, 0.65);
+  color: #86efac;
+}
+
+.chamado-timers-linha {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.chamado-timer-espera {
+  color: #fdba74;
+}
+
+.chamado-timer-execucao {
+  color: #7dd3fc;
+}
+
 /* Nota de Atualizações do Site */
 .site-release-notes-banner {
   margin: 0 auto 14px;
