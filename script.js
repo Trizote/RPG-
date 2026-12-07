@@ -42,18 +42,18 @@ const STORAGE_KEYS = Object.freeze({
   COOKIE_CONSENT: "ordem_de_arkan_lgpd_v1",
   ADMIN_TARGET_UID: "ordem_de_arkan_admin_target_uid_v1",
   ADMIN_RECENT_UIDS: "ordem_de_arkan_admin_recent_uids_v1",
-  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v2",
+  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v3",
   SUPPORT_TICKETS: "ordem_de_arkan_support_tickets_v1"
 });
 
 // Coloque aqui APENAS os itens da atualização mais recente (não acumule versões antigas)
 const SITE_RELEASE_NOTE = Object.freeze({
-  version: "2026-12-07-release-notes-fix",
+  version: "2026-12-07-v3",
   title: "Novidades da Atualização",
   subtitle: "Dezembro de 2026",
   items: Object.freeze([
-    "Dispensa da nota de atualização mantida entre sessões e novos logins para a mesma versão.",
-    "Exibição restrita apenas aos itens da atualização atual, sem acúmulo de atualizações anteriores."
+    "Guias e seções independentes: sem troca ou interligação automática ao rolar a tela.",
+    "Nota de atualizações exibida corretamente na sessão com dispensa por versão."
   ])
 });
 
@@ -235,7 +235,6 @@ const NUMERIC_BOUNDS = Object.freeze({
 });
 
 const uidWriteQueues = new Map();
-let ignoreAutoScrollSectionUntil = 0;
 
 const state = {
   user: null,
@@ -252,7 +251,6 @@ const state = {
   cookieConsentAccepted: false,
   activeSectionId: "dados-agente",
   nenCategory: "",
-  scrollRafId: null,
   themeRafId: null,
   saveTimer: null,
   heartbeatTimer: null,
@@ -1880,15 +1878,25 @@ function ensureSiteReleaseNotesBannerElement() {
   if (document.getElementById("site-release-notes-banner")) return;
   const appFicha = document.getElementById("app-ficha");
   const mainEl = document.querySelector("main.container");
-  const anchorParent = mainEl && mainEl.parentNode ? mainEl.parentNode : appFicha;
+  const anchorParent = (mainEl && mainEl.parentNode) || appFicha;
   if (!anchorParent) return;
 
   const banner = document.createElement("aside");
   banner.id = "site-release-notes-banner";
   banner.className = "site-release-notes-banner";
   banner.hidden = true;
+  banner.style.display = "none";
   banner.setAttribute("role", "region");
   banner.setAttribute("aria-label", "Nota de atualizações do site");
+  banner.style.cssText = [
+    "margin: 10px auto 12px",
+    "padding: 12px 14px",
+    "max-width: 1120px",
+    "border-radius: 10px",
+    "border: 1px solid rgba(125, 211, 252, 0.45)",
+    "background: rgba(17, 29, 44, 0.96)",
+    "color: #eef6ff"
+  ].join(";");
 
   if (mainEl && mainEl.parentNode === anchorParent) {
     anchorParent.insertBefore(banner, mainEl);
@@ -1905,6 +1913,7 @@ function renderSiteReleaseNotesBanner() {
   const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
   if (!hasSession || isCurrentReleaseNoteDismissed()) {
     banner.hidden = true;
+    banner.style.display = "none";
     return;
   }
 
@@ -1912,28 +1921,34 @@ function renderSiteReleaseNotesBanner() {
 
   const topRow = document.createElement("div");
   topRow.className = "site-release-notes-top";
+  topRow.style.cssText = "display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px;";
 
   const titleEl = document.createElement("strong");
   titleEl.className = "site-release-notes-titulo";
   titleEl.textContent = SITE_RELEASE_NOTE.title;
+  titleEl.style.cssText = "color: #7dd3fc; font-size: 13.5px;";
 
   const metaEl = document.createElement("span");
   metaEl.className = "site-release-notes-meta";
   metaEl.textContent = SITE_RELEASE_NOTE.subtitle;
+  metaEl.style.cssText = "color: #cbd5e1; font-size: 12px;";
 
   topRow.appendChild(titleEl);
   topRow.appendChild(metaEl);
 
   const ul = document.createElement("ul");
   ul.className = "site-release-notes-lista";
+  ul.style.cssText = "margin: 0 0 8px; padding-left: 18px; font-size: 13px; line-height: 1.45;";
   SITE_RELEASE_NOTE.items.forEach((txt) => {
     const li = document.createElement("li");
     li.textContent = txt;
+    li.style.marginBottom = "3px";
     ul.appendChild(li);
   });
 
   const actionsRow = document.createElement("div");
   actionsRow.className = "site-release-notes-acoes";
+  actionsRow.style.cssText = "display: flex; justify-content: flex-end;";
 
   const dismissBtn = document.createElement("button");
   dismissBtn.type = "button";
@@ -1947,6 +1962,7 @@ function renderSiteReleaseNotesBanner() {
   banner.appendChild(ul);
   banner.appendChild(actionsRow);
   banner.hidden = false;
+  banner.style.display = "block";
 }
 
 /* --------------------------------------------------------------------------
@@ -4361,7 +4377,7 @@ function recalculateSkillsTable() {
 }
 
 /* --------------------------------------------------------------------------
-   Feedback Visual de Seção Ativa (Sem Auto-Interligação) e Tema por Nen
+   Seleção Manual de Guia/Seção (Sem Auto-Interligação) e Tema por Nen
    -------------------------------------------------------------------------- */
 function getSectionLabelById(sectionId) {
   const found = TRACKED_SECTIONS.find((sec) => sec.id === sectionId);
@@ -4370,8 +4386,7 @@ function getSectionLabelById(sectionId) {
 
 function setActiveSectionIndicator(sectionId, options = {}) {
   if (!sectionId) return;
-  const { fromUserClick = false, syncPresence = false } = options;
-  if (!fromUserClick && Date.now() < ignoreAutoScrollSectionUntil) return;
+  const { syncPresence = false } = options;
 
   state.activeSectionId = sectionId;
 
@@ -4394,35 +4409,6 @@ function setActiveSectionIndicator(sectionId, options = {}) {
   if (syncPresence && state.user && !state.offlineMode) {
     sendPresenceHeartbeat();
   }
-}
-
-function detectCurrentSectionFromScroll() {
-  if (Date.now() < ignoreAutoScrollSectionUntil) return;
-  const headerEl = document.querySelector(".topo");
-  const headerOffset = (headerEl ? headerEl.offsetHeight : 76) + 28;
-  const scrollPos = window.scrollY + headerOffset;
-
-  let currentId = state.activeSectionId || TRACKED_SECTIONS[0].id;
-  for (let i = 0; i < TRACKED_SECTIONS.length; i += 1) {
-    const secEl = document.getElementById(TRACKED_SECTIONS[i].id);
-    if (!secEl) continue;
-    if (secEl.offsetTop <= scrollPos) {
-      currentId = TRACKED_SECTIONS[i].id;
-    }
-  }
-
-  if (currentId !== state.activeSectionId) {
-    setActiveSectionIndicator(currentId, { fromUserClick: false, syncPresence: false });
-  }
-}
-
-function scheduleScrollSectionCheck() {
-  if (Date.now() < ignoreAutoScrollSectionUntil) return;
-  if (state.scrollRafId !== null) return;
-  state.scrollRafId = window.requestAnimationFrame(() => {
-    state.scrollRafId = null;
-    detectCurrentSectionFromScroll();
-  });
 }
 
 function normalizeNenCategory(rawValue) {
@@ -4838,6 +4824,7 @@ function applySheetData(data, preserveExistingNotice = false) {
   applyNenTheme(nenSelect ? nenSelect.value : "");
   recalculateSkillsTable();
   captureBaselineFields(fields);
+  renderSiteReleaseNotesBanner();
   renderPlayerNoticeBanner();
   renderTopTicketTimerAndAutoNotice();
   syncAdminQuickInputsFromSheet();
@@ -5769,17 +5756,13 @@ function bindEvents() {
       const targetId = link.getAttribute("data-secao-alvo");
       if (!targetId) return;
       ev.preventDefault();
-      ignoreAutoScrollSectionUntil = Date.now() + 900;
-      setActiveSectionIndicator(targetId, { fromUserClick: true, syncPresence: true });
+      setActiveSectionIndicator(targetId, { syncPresence: true });
       const targetEl = document.getElementById(targetId);
       if (targetEl) {
         targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     });
   });
-
-  window.addEventListener("scroll", scheduleScrollSectionCheck, { passive: true });
-  window.addEventListener("resize", scheduleScrollSectionCheck, { passive: true });
 
   const mainEl = document.querySelector("main.container");
   if (mainEl) {
@@ -5887,7 +5870,7 @@ document.addEventListener("DOMContentLoaded", () => {
   renderPlayerNoticeBanner();
   renderTopTicketTimerAndAutoNotice();
   updateAuthUI();
-  setActiveSectionIndicator("dados-agente", { fromUserClick: true, syncPresence: false });
+  setActiveSectionIndicator("dados-agente", { syncPresence: false });
   bindEvents();
   initFirebase();
 });
