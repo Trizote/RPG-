@@ -238,6 +238,7 @@ const state = {
   user: null,
   offlineMode: false,
   firebaseReady: false,
+  _authListenerAttached: false,
   auth: null,
   db: null,
   firebaseModules: null,
@@ -4676,24 +4677,50 @@ function readLocalSheetCopyForUser(uid) {
 }
 
 /* --------------------------------------------------------------------------
-   Firebase Authentication & Cloud Firestore
+   Firebase Authentication & Cloud Firestore (com Retry e Sem Alarme na Abertura)
    -------------------------------------------------------------------------- */
 async function loadFirebaseSdk() {
-  if (state.firebaseModules) return state.firebaseModules;
+  if (
+    state.firebaseModules &&
+    state.firebaseModules.appMod &&
+    state.firebaseModules.authMod &&
+    state.firebaseModules.firestoreMod
+  ) {
+    return state.firebaseModules;
+  }
 
   const baseUrl = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
-  const [appMod, authMod, firestoreMod] = await Promise.all([
-    import(`${baseUrl}/firebase-app.js`),
-    import(`${baseUrl}/firebase-auth.js`),
-    import(`${baseUrl}/firebase-firestore.js`)
-  ]);
+  let lastError = null;
 
-  state.firebaseModules = { appMod, authMod, firestoreMod };
-  return state.firebaseModules;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const [appMod, authMod, firestoreMod] = await Promise.all([
+        import(`${baseUrl}/firebase-app.js`),
+        import(`${baseUrl}/firebase-auth.js`),
+        import(`${baseUrl}/firebase-firestore.js`)
+      ]);
+
+      state.firebaseModules = { appMod, authMod, firestoreMod };
+      return state.firebaseModules;
+    } catch (err) {
+      lastError = err;
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+    }
+  }
+
+  throw lastError || new Error("Falha ao carregar módulos do Firebase.");
 }
 
 async function initFirebase() {
   try {
+    if (state.firebaseReady && state.auth && state.db && state.firebaseModules) {
+      const { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, deleteUser } =
+        state.firebaseModules.authMod;
+      return { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, deleteUser };
+    }
+
     const { appMod, authMod, firestoreMod } = await loadFirebaseSdk();
     const { initializeApp, getApps, getApp } = appMod;
     const {
@@ -4735,34 +4762,39 @@ async function initFirebase() {
     };
     state.firebaseReady = true;
 
-    onAuthStateChanged(auth, async (user) => {
-      try {
-        if (user) {
-          state.user = user;
-          state.offlineMode = false;
-          state.adminRecentUids = loadRecentAdminUidsFromStorage();
+    if (!state._authListenerAttached) {
+      state._authListenerAttached = true;
+      onAuthStateChanged(auth, async (user) => {
+        try {
+          if (user) {
+            state.user = user;
+            state.offlineMode = false;
+            state.adminRecentUids = loadRecentAdminUidsFromStorage();
 
-          const savedTarget = user.uid === ADMIN_UID ? loadAdminTargetUidFromStorage() : "";
-          state.adminTargetUid = savedTarget;
-          state.adminDraftUid = savedTarget;
+            const savedTarget = user.uid === ADMIN_UID ? loadAdminTargetUidFromStorage() : "";
+            state.adminTargetUid = savedTarget;
+            state.adminDraftUid = savedTarget;
 
-          updateAuthUI();
-          const targetUid = getActiveTargetUid();
-          startNoticeRealtimeListener(targetUid);
-          startPresenceHeartbeat();
-          await loadFromFirestore(targetUid, Boolean(savedTarget && savedTarget !== user.uid));
-        } else {
-          state.user = null;
-          state.lastSavedSnapshot = "";
-          clearLocalSheetCopy();
-          updateAuthUI();
+            updateAuthUI();
+            const targetUid = getActiveTargetUid();
+            startNoticeRealtimeListener(targetUid);
+            startPresenceHeartbeat();
+            await loadFromFirestore(targetUid, Boolean(savedTarget && savedTarget !== user.uid));
+          } else {
+            state.user = null;
+            state.lastSavedSnapshot = "";
+            clearLocalSheetCopy();
+            updateAuthUI();
+          }
+        } catch (authStateErr) {
+          const msg = recordTechnicalError("Estado de Autenticação", authStateErr);
+          setStatusBanner(msg, "error");
+          if (!state.user) {
+            setEntradaStatus(msg);
+          }
         }
-      } catch (authStateErr) {
-        const msg = recordTechnicalError("Estado de Autenticação", authStateErr);
-        setStatusBanner(msg, "error");
-        setEntradaStatus(msg);
-      }
-    });
+      });
+    }
 
     return {
       signInWithEmailAndPassword,
@@ -4772,9 +4804,7 @@ async function initFirebase() {
     };
   } catch (err) {
     state.firebaseReady = false;
-    const msg = recordTechnicalError("Inicialização Firebase", err);
-    setEntradaStatus(`${msg} — Você ainda pode usar o modo Offline/Local.`);
-    setStatusBanner(msg, "error");
+    recordTechnicalError("Inicialização Firebase", err);
     return null;
   }
 }
@@ -4838,7 +4868,11 @@ async function handleAuthSubmit(event) {
   try {
     const authApi = await initFirebase();
     if (!authApi || !state.auth) {
-      setEntradaStatus("Firebase indisponível no momento. Use o modo offline/local.");
+      const msg = recordTechnicalError("Autenticação Firebase", {
+        code: "firebase-init-failed",
+        message: "Não foi possível inicializar o serviço de autenticação."
+      });
+      setEntradaStatus(msg);
       return;
     }
 
