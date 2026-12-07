@@ -16,6 +16,7 @@
    + Comando /removertodos para limpar avisos de todos os usuários de uma vez
    + Entrega em Tempo Real (onSnapshot) sem recarregar a página + Fila Segura
    + Canal de Suporte + ntfy.sh + Estados em Espera / Executando + Cronômetros ao Vivo
+   + Timer Animado no Topo (Dados do Agente) + Mensagens Automáticas (30 min em Concluído)
    + Tabela de Usuários Online + Chamados (Em espera / Executando / Concluir / Excluir)
    Criador: Lucas Ramalho Gavasso Trizote
    ========================================================================== */
@@ -65,6 +66,7 @@ const SUPPORT_FIELD_KEY = "id:suporte_chamados_meta";
 const MAX_ACCOUNT_SLOTS = 8;
 const MAX_NOTICE_HOURS = 24;
 const MAX_NOTICE_MINUTES = MAX_NOTICE_HOURS * 60;
+const COMPLETED_NOTICE_DURATION_MS = 30 * 60 * 1000;
 const MAX_RECENT_UIDS = 6;
 const MAX_ADMIN_LOGS = 25;
 const OVERLOAD_SKILL_PENALTY = -5;
@@ -279,6 +281,8 @@ const state = {
   adminDiffText: "",
   activeNotice: null,
   noticeExpiryTimer: null,
+  ticketAutoNotice: null,
+  ticketAutoNoticeTimer: null,
   nenAbilities: [],
   lastAbilityFeedback: createSafeRecord(),
   supportTickets: [],
@@ -678,7 +682,7 @@ async function sendNewTicketNtfyNotification(ticket) {
 }
 
 /* --------------------------------------------------------------------------
-   Estados e Cronômetros em Tempo Real dos Chamados (Em espera / Executando)
+   Estados, Cronômetros no Topo (Dados do Agente) e Mensagens Automáticas
    -------------------------------------------------------------------------- */
 function normalizeTicketStatus(rawStatus) {
   if (rawStatus === "waiting") return "waiting";
@@ -754,9 +758,202 @@ function transitionTicketToStatus(ticket, nextStatus, nowMs = Date.now()) {
   };
 }
 
+function getTicketStatusAutoMessage(status) {
+  if (status === "waiting") return "Seu chamado está em espera.";
+  if (status === "running") return "Seu chamado está em execução.";
+  if (status === "done") return "Seu chamado foi concluído.";
+  return "";
+}
+
+function clearTicketAutoNotice() {
+  state.ticketAutoNotice = null;
+  if (state.ticketAutoNoticeTimer) {
+    clearTimeout(state.ticketAutoNoticeTimer);
+    state.ticketAutoNoticeTimer = null;
+  }
+  renderTopTicketTimerAndAutoNotice();
+}
+
+function applyTicketStatusAutoMessage(ticketOrStatus) {
+  const status = typeof ticketOrStatus === "string"
+    ? normalizeTicketStatus(ticketOrStatus)
+    : normalizeTicketStatus(ticketOrStatus?.status);
+
+  // "Em espera" só sai quando o chamado for colocado em modo de execução
+  if (status === "open") {
+    renderTopTicketTimerAndAutoNotice();
+    return;
+  }
+
+  if (state.ticketAutoNoticeTimer) {
+    clearTimeout(state.ticketAutoNoticeTimer);
+    state.ticketAutoNoticeTimer = null;
+  }
+
+  if (status === "waiting" || status === "running") {
+    state.ticketAutoNotice = {
+      status,
+      text: getTicketStatusAutoMessage(status),
+      expiresAt: null
+    };
+  } else if (status === "done") {
+    const expiresAt = Date.now() + COMPLETED_NOTICE_DURATION_MS;
+    state.ticketAutoNotice = {
+      status: "done",
+      text: getTicketStatusAutoMessage("done"),
+      expiresAt
+    };
+    state.ticketAutoNoticeTimer = setTimeout(() => {
+      state.ticketAutoNoticeTimer = null;
+      if (state.ticketAutoNotice && state.ticketAutoNotice.status === "done") {
+        state.ticketAutoNotice = null;
+        renderTopTicketTimerAndAutoNotice();
+      }
+    }, COMPLETED_NOTICE_DURATION_MS + 250);
+  }
+
+  renderTopTicketTimerAndAutoNotice();
+}
+
+function ensureTopTicketHudElement() {
+  if (document.getElementById("top-ticket-hud-box")) return;
+  const dadosAgenteSec = document.getElementById("dados-agente");
+  const mainEl = document.querySelector("main.container");
+  const anchorParent = mainEl || (dadosAgenteSec && dadosAgenteSec.parentNode);
+  if (!anchorParent) return;
+
+  if (!document.getElementById("ticket-hud-anim-style")) {
+    const styleEl = document.createElement("style");
+    styleEl.id = "ticket-hud-anim-style";
+    styleEl.textContent = `
+      @keyframes arkanHudSlidePulse {
+        0% { transform: translateY(-3px); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.45); }
+        50% { box-shadow: 0 0 14px 2px rgba(56, 189, 248, 0.25); }
+        100% { transform: translateY(0); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+      }
+      @keyframes arkanDotBlink {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.35; transform: scale(0.82); }
+      }
+      .arkan-ticket-hud-anim {
+        animation: arkanHudSlidePulse 2.2s ease-in-out infinite;
+      }
+      .arkan-ticket-dot-anim {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #38bdf8;
+        margin-right: 6px;
+        animation: arkanDotBlink 1.2s ease-in-out infinite;
+      }
+    `;
+    document.head.appendChild(styleEl);
+  }
+
+  const box = document.createElement("div");
+  box.id = "top-ticket-hud-box";
+  box.className = "arkan-ticket-hud-anim";
+  box.hidden = true;
+  box.style.cssText = [
+    "margin: 0 0 12px",
+    "padding: 10px 14px",
+    "border-radius: 10px",
+    "border: 1px solid rgba(56, 189, 248, 0.55)",
+    "background: linear-gradient(90deg, rgba(15, 29, 46, 0.96), rgba(22, 41, 63, 0.96))",
+    "color: #f0f9ff",
+    "font-size: 13px"
+  ].join(";");
+
+  if (dadosAgenteSec && dadosAgenteSec.parentNode === anchorParent) {
+    anchorParent.insertBefore(box, dadosAgenteSec);
+  } else {
+    anchorParent.prepend(box);
+  }
+}
+
+function renderTopTicketTimerAndAutoNotice() {
+  ensureTopTicketHudElement();
+  const box = document.getElementById("top-ticket-hud-box");
+  if (!box) return;
+
+  const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
+  if (!hasSession) {
+    box.hidden = true;
+    return;
+  }
+
+  if (state.ticketAutoNotice && state.ticketAutoNotice.expiresAt && Date.now() >= state.ticketAutoNotice.expiresAt) {
+    state.ticketAutoNotice = null;
+  }
+
+  const activeTicket = Array.isArray(state.supportTickets)
+    ? state.supportTickets.find((t) => t && t.status !== "done")
+    : null;
+
+  const autoNotice = state.ticketAutoNotice;
+
+  if (!activeTicket && !autoNotice) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+
+  box.hidden = false;
+  box.innerHTML = "";
+
+  if (activeTicket) {
+    const { waitMs, runMs, status } = computeTicketLiveDurationsMs(activeTicket, Date.now());
+    const topLine = document.createElement("div");
+    topLine.style.cssText = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;";
+
+    const leftPart = document.createElement("span");
+    const dot = document.createElement("span");
+    dot.className = "arkan-ticket-dot-anim";
+    const label = document.createElement("strong");
+    label.textContent = `Dados do Agente · Chamado [${formatTicketStatusLabel(status)}]`;
+    leftPart.appendChild(dot);
+    leftPart.appendChild(label);
+
+    const timerPart = document.createElement("span");
+    timerPart.style.cssText = "font-family: monospace; font-size: 12px; color: #bae6fd;";
+    timerPart.textContent = `⏳ Espera: ${formatDurationClock(waitMs)} | ⚙️ Execução: ${formatDurationClock(runMs)}`;
+
+    topLine.appendChild(leftPart);
+    topLine.appendChild(timerPart);
+    box.appendChild(topLine);
+  }
+
+  if (autoNotice && autoNotice.text) {
+    const noticeLine = document.createElement("div");
+    noticeLine.style.cssText = [
+      "margin-top: 8px",
+      "padding: 8px 10px",
+      "border-radius: 7px",
+      "font-weight: 600",
+      autoNotice.status === "waiting"
+        ? "background: rgba(120, 68, 16, 0.55); border: 1px solid rgba(251, 191, 36, 0.55); color: #fde68a;"
+        : autoNotice.status === "running"
+          ? "background: rgba(14, 74, 110, 0.6); border: 1px solid rgba(56, 189, 248, 0.6); color: #e0f2fe;"
+          : "background: rgba(20, 83, 65, 0.6); border: 1px solid rgba(52, 211, 153, 0.6); color: #d1fae5;"
+    ].join(";");
+
+    if (autoNotice.status === "done" && autoNotice.expiresAt) {
+      const minsLeft = Math.max(1, Math.ceil((autoNotice.expiresAt - Date.now()) / 60000));
+      noticeLine.textContent = `${autoNotice.text} (visível por mais ~${minsLeft} min)`;
+    } else {
+      noticeLine.textContent = autoNotice.text;
+    }
+
+    box.appendChild(noticeLine);
+  }
+}
+
 function startTicketLiveClock() {
   if (state.ticketClockTimer) return;
   state.ticketClockTimer = setInterval(() => {
+    renderTopTicketTimerAndAutoNotice();
+
     const hasOpenOrActive =
       state.supportTickets.some((t) => t.status !== "done") ||
       state.adminInboxTickets.some((t) => t.status !== "done");
@@ -907,6 +1104,7 @@ function loadSupportTicketsLocal() {
         completedAt: sanitizeSingleLine(String(item?.completedAt || ""), 40)
       }));
       renderUserSupportTickets();
+      renderTopTicketTimerAndAutoNotice();
     }
   } catch {
     // Ignora falha de storage
@@ -944,6 +1142,9 @@ async function handleSupportFormSubmit(event) {
   if (submitBtn) submitBtn.disabled = true;
 
   try {
+    // Ao abrir um novo chamado, limpa mensagens automáticas anteriores para só voltarem conforme este novo chamado
+    clearTicketAutoNotice();
+
     const isoNow = new Date(nowMs).toISOString();
     const ticket = {
       id: `sup-${nowMs}-${Math.floor(Math.random() * 100000)}`,
@@ -968,6 +1169,7 @@ async function handleSupportFormSubmit(event) {
     state.supportTickets = Array.from(byId.values()).slice(0, 15);
     persistSupportTicketsLocal();
     renderUserSupportTickets();
+    renderTopTicketTimerAndAutoNotice();
 
     sendNewTicketNtfyNotification(ticket);
 
@@ -1308,6 +1510,7 @@ async function handleAdminSetSupportTicketStatus(ticket, desiredStatus) {
       );
       persistSupportTicketsLocal();
       renderUserSupportTickets();
+      applyTicketStatusAutoMessage(updatedLocalTicket);
     }
 
     appendAdminLog(
@@ -1360,6 +1563,7 @@ async function handleAdminDeleteSupportTicket(ticket) {
       state.supportTickets = state.supportTickets.filter((item) => item.id !== ticket.id);
       persistSupportTicketsLocal();
       renderUserSupportTickets();
+      renderTopTicketTimerAndAutoNotice();
     }
 
     appendAdminLog(`Chamado de suporte excluído (UID ${targetDocUid})`);
@@ -1382,6 +1586,7 @@ function ensureAdminSupportInboxElement() {
   section.id = "admin-support-inbox-section";
   section.className = "secao";
   section.hidden = true;
+  section.style.display = "none";
   section.setAttribute("aria-label", "Chamados de suporte recebidos");
 
   const card = document.createElement("div");
@@ -1426,6 +1631,15 @@ function ensureAdminSupportInboxElement() {
 }
 
 function renderAdminSupportInbox(tickets) {
+  if (!isCurrentUserAdmin()) {
+    const sec = document.getElementById("admin-support-inbox-section");
+    if (sec) {
+      sec.hidden = true;
+      sec.style.display = "none";
+    }
+    return;
+  }
+
   ensureAdminSupportInboxElement();
   const section = document.getElementById("admin-support-inbox-section");
   const summary = document.getElementById("admin-support-resumo");
@@ -1434,6 +1648,7 @@ function renderAdminSupportInbox(tickets) {
 
   const show = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
   section.hidden = !show;
+  section.style.display = show ? "block" : "none";
   if (!show) return;
 
   listBox.innerHTML = "";
@@ -1604,17 +1819,34 @@ async function refreshAdminSupportInbox() {
 
 function updateAdminOnlineSectionVisibility() {
   const section = document.getElementById("admin-online-section");
-  ensureAdminSupportInboxElement();
   const supportSec = document.getElementById("admin-support-inbox-section");
 
   const show = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
-  if (section) section.hidden = !show;
-  if (supportSec) supportSec.hidden = !show;
-
-  if (show) {
-    refreshAdminOnlineUsersTable();
-    refreshAdminSupportInbox();
+  if (!show) {
+    if (section) {
+      section.hidden = true;
+      section.style.display = "none";
+    }
+    if (supportSec) {
+      supportSec.hidden = true;
+      supportSec.style.display = "none";
+    }
+    return;
   }
+
+  ensureAdminSupportInboxElement();
+  const activeSupportSec = document.getElementById("admin-support-inbox-section");
+  if (section) {
+    section.hidden = false;
+    section.style.display = "block";
+  }
+  if (activeSupportSec) {
+    activeSupportSec.hidden = false;
+    activeSupportSec.style.display = "block";
+  }
+
+  refreshAdminOnlineUsersTable();
+  refreshAdminSupportInbox();
 }
 
 /* --------------------------------------------------------------------------
@@ -2507,9 +2739,17 @@ function startNoticeRealtimeListener(targetUid) {
 
       if (fields && cleanUid === state.user.uid) {
         const syncedTickets = parseSupportTicketsFromFields(fields, cleanUid);
+        const prevById = new Map((state.supportTickets || []).map((item) => [item.id, item]));
+        syncedTickets.forEach((nextT) => {
+          const prevT = prevById.get(nextT.id);
+          if (prevT && prevT.status !== nextT.status) {
+            applyTicketStatusAutoMessage(nextT);
+          }
+        });
         state.supportTickets = syncedTickets;
         persistSupportTicketsLocal();
         renderUserSupportTickets();
+        renderTopTicketTimerAndAutoNotice();
         if (isCurrentUserAdmin()) {
           refreshAdminSupportInbox();
         }
@@ -3367,7 +3607,10 @@ function updateAdminBarUI() {
     state.adminAllCommandsActive = false;
     applySheetReadOnlyState();
     updateAdminOnlineSectionVisibility();
-    if (bar) bar.hidden = true;
+    if (bar) {
+      bar.hidden = true;
+      bar.style.display = "none";
+    }
     return;
   }
 
@@ -3375,7 +3618,10 @@ function updateAdminBarUI() {
   const activeBar = document.getElementById("admin-uid-bar");
   const activeBadge = document.getElementById("admin-target-status");
 
-  if (activeBar) activeBar.hidden = false;
+  if (activeBar) {
+    activeBar.hidden = false;
+    activeBar.style.display = "flex";
+  }
   if (activeBadge) {
     const modeLabel = state.adminReadOnly ? " · SOMENTE LEITURA" : " · Edição ativa";
     if (state.adminTargetUid && state.adminTargetUid !== state.user.uid) {
@@ -3402,6 +3648,7 @@ function ensureAdminBarElement() {
   const bar = document.createElement("section");
   bar.id = "admin-uid-bar";
   bar.hidden = true;
+  bar.style.display = "none";
   bar.setAttribute("aria-label", "Prompt de Comando do Administrador");
   bar.style.cssText = [
     "margin: 10px auto 12px",
@@ -4245,6 +4492,7 @@ function showFichaApp() {
   renderSiteReleaseNotesBanner();
   renderPlayerNoticeBanner();
   renderUserSupportTickets();
+  renderTopTicketTimerAndAutoNotice();
   startTicketLiveClock();
 }
 
@@ -4339,6 +4587,7 @@ function updateAuthUI() {
     renderSiteReleaseNotesBanner();
     renderPlayerNoticeBanner();
     renderUserSupportTickets();
+    renderTopTicketTimerAndAutoNotice();
     startTicketLiveClock();
     showFichaApp();
     return;
@@ -4366,6 +4615,7 @@ function updateAuthUI() {
     renderSiteReleaseNotesBanner();
     renderPlayerNoticeBanner();
     renderUserSupportTickets();
+    renderTopTicketTimerAndAutoNotice();
     startTicketLiveClock();
     showFichaApp();
     return;
@@ -4373,6 +4623,7 @@ function updateAuthUI() {
 
   if (loggedInBox) loggedInBox.hidden = true;
   if (offlineBox) offlineBox.hidden = true;
+  renderTopTicketTimerAndAutoNotice();
   showEntradaScreen("");
 }
 
@@ -4536,6 +4787,7 @@ function applySheetData(data, preserveExistingNotice = false) {
       state.supportTickets = cloudTickets;
       persistSupportTicketsLocal();
       renderUserSupportTickets();
+      renderTopTicketTimerAndAutoNotice();
     }
   }
 
@@ -4581,6 +4833,7 @@ function applySheetData(data, preserveExistingNotice = false) {
   recalculateSkillsTable();
   captureBaselineFields(fields);
   renderPlayerNoticeBanner();
+  renderTopTicketTimerAndAutoNotice();
   syncAdminQuickInputsFromSheet();
   renderAdminCommandFunctionsBelow();
   applySheetReadOnlyState();
@@ -5621,9 +5874,11 @@ document.addEventListener("DOMContentLoaded", () => {
   ensureSiteReleaseNotesBannerElement();
   ensureAdminBarElement();
   ensurePlayerNoticeBannerElement();
+  ensureTopTicketHudElement();
   ensureAdminSupportInboxElement();
   renderSiteReleaseNotesBanner();
   renderPlayerNoticeBanner();
+  renderTopTicketTimerAndAutoNotice();
   updateAuthUI();
   detectCurrentSectionFromScroll();
   bindEvents();
