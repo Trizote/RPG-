@@ -236,6 +236,15 @@ const NUMERIC_BOUNDS = Object.freeze({
 
 const uidWriteQueues = new Map();
 
+function createDefaultAccountSlots() {
+  return {
+    activeSlotId: "slot-1",
+    slots: {
+      "slot-1": { name: "Agente Principal", fields: createSafeRecord() }
+    }
+  };
+}
+
 const state = {
   user: null,
   offlineMode: false,
@@ -286,13 +295,34 @@ const state = {
   lastAbilityFeedback: createSafeRecord(),
   supportTickets: [],
   adminInboxTickets: [],
-  accountSlots: {
-    activeSlotId: "slot-1",
-    slots: {
-      "slot-1": { name: "Agente Principal", fields: createSafeRecord() }
-    }
-  }
+  accountSlots: createDefaultAccountSlots()
 };
+
+function resetSessionScopedState() {
+  state.accountSlots = createDefaultAccountSlots();
+  state.supportTickets = [];
+  state.ticketAutoNotice = null;
+  if (state.ticketAutoNoticeTimer) {
+    clearTimeout(state.ticketAutoNoticeTimer);
+    state.ticketAutoNoticeTimer = null;
+  }
+  state.activeNotice = null;
+  if (state.noticeExpiryTimer) {
+    clearTimeout(state.noticeExpiryTimer);
+    state.noticeExpiryTimer = null;
+  }
+  state.lastSavedSnapshot = "";
+  captureBaselineFields(createSafeRecord());
+  try {
+    sessionStorage.removeItem(STORAGE_KEYS.SUPPORT_TICKETS);
+  } catch {
+    // Ignora falha de storage
+  }
+  syncSlotDropdownUI();
+  renderUserSupportTickets();
+  renderTopTicketTimerAndAutoNotice();
+  renderPlayerNoticeBanner();
+}
 
 function isForbiddenKey(key) {
   return typeof key !== "string" || FORBIDDEN_KEYS.includes(key.toLowerCase());
@@ -1076,7 +1106,14 @@ function buildSupportDiagnosticSummary() {
 
 function persistSupportTicketsLocal() {
   try {
-    sessionStorage.setItem(STORAGE_KEYS.SUPPORT_TICKETS, JSON.stringify(state.supportTickets.slice(0, 15)));
+    const ownerUid = state.user && state.user.uid ? state.user.uid : "offline";
+    sessionStorage.setItem(
+      STORAGE_KEYS.SUPPORT_TICKETS,
+      JSON.stringify({
+        uid: ownerUid,
+        tickets: state.supportTickets.slice(0, 15)
+      })
+    );
   } catch {
     // Ignora falha de storage
   }
@@ -1087,23 +1124,29 @@ function loadSupportTicketsLocal() {
     const raw = sessionStorage.getItem(STORAGE_KEYS.SUPPORT_TICKETS);
     if (!raw) return;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      state.supportTickets = parsed.slice(0, 15).map((item, idx) => ({
-        id: sanitizeSingleLine(String(item?.id || `sup-local-${idx}`), 64),
-        subject: sanitizeSingleLine(String(item?.subject || "Geral"), 80) || "Geral",
-        message: sanitizeText(String(item?.message || ""), 1500).trim(),
-        mode: sanitizeSingleLine(String(item?.mode || "online"), 20),
-        uid: sanitizeSingleLine(String(item?.uid || "offline"), 128),
-        status: normalizeTicketStatus(item?.status),
-        createdAt: sanitizeSingleLine(String(item?.createdAt || ""), 40),
-        statusChangedAt: sanitizeSingleLine(String(item?.statusChangedAt || item?.createdAt || ""), 40),
-        waitElapsedMs: Math.max(0, Math.trunc(Number(item?.waitElapsedMs) || 0)),
-        runElapsedMs: Math.max(0, Math.trunc(Number(item?.runElapsedMs) || 0)),
-        completedAt: sanitizeSingleLine(String(item?.completedAt || ""), 40)
-      }));
+    const expectedUid = state.user && state.user.uid ? state.user.uid : "offline";
+    if (!parsed || typeof parsed !== "object" || parsed.uid !== expectedUid) {
+      state.supportTickets = [];
       renderUserSupportTickets();
       renderTopTicketTimerAndAutoNotice();
+      return;
     }
+    const items = Array.isArray(parsed.tickets) ? parsed.tickets : [];
+    state.supportTickets = items.slice(0, 15).map((item, idx) => ({
+      id: sanitizeSingleLine(String(item?.id || `sup-local-${idx}`), 64),
+      subject: sanitizeSingleLine(String(item?.subject || "Geral"), 80) || "Geral",
+      message: sanitizeText(String(item?.message || ""), 1500).trim(),
+      mode: sanitizeSingleLine(String(item?.mode || "online"), 20),
+      uid: sanitizeSingleLine(String(item?.uid || expectedUid), 128),
+      status: normalizeTicketStatus(item?.status),
+      createdAt: sanitizeSingleLine(String(item?.createdAt || ""), 40),
+      statusChangedAt: sanitizeSingleLine(String(item?.statusChangedAt || item?.createdAt || ""), 40),
+      waitElapsedMs: Math.max(0, Math.trunc(Number(item?.waitElapsedMs) || 0)),
+      runElapsedMs: Math.max(0, Math.trunc(Number(item?.runElapsedMs) || 0)),
+      completedAt: sanitizeSingleLine(String(item?.completedAt || ""), 40)
+    }));
+    renderUserSupportTickets();
+    renderTopTicketTimerAndAutoNotice();
   } catch {
     // Ignora falha de storage
   }
@@ -5015,6 +5058,8 @@ async function initFirebase() {
           if (user) {
             state.user = user;
             state.offlineMode = false;
+            resetSessionScopedState();
+            resetSheetFieldsToDefault();
             state.adminRecentUids = loadRecentAdminUidsFromStorage();
 
             const savedTarget = user.uid === ADMIN_UID ? loadAdminTargetUidFromStorage() : "";
@@ -5028,7 +5073,7 @@ async function initFirebase() {
             await loadFromFirestore(targetUid, Boolean(savedTarget && savedTarget !== user.uid));
           } else {
             state.user = null;
-            state.lastSavedSnapshot = "";
+            resetSessionScopedState();
             clearLocalSheetCopy();
             updateAuthUI();
           }
@@ -5154,7 +5199,7 @@ function handleEnterOfflineMode(event) {
   clearAuthSensitiveInputs();
   state.user = null;
   state.offlineMode = true;
-  state.lastSavedSnapshot = "";
+  resetSessionScopedState();
   clearLocalSheetCopy();
   resetSheetFieldsToDefault();
   updateAuthUI();
@@ -5186,7 +5231,7 @@ async function handleLogout(event) {
   }
 
   state.user = null;
-  state.lastSavedSnapshot = "";
+  resetSessionScopedState();
   resetSheetFieldsToDefault();
   updateAuthUI();
   setStatusBanner("Você saiu da conta.", "info");
@@ -5207,7 +5252,7 @@ function handleBackToEntryScreen(event) {
   clearAuthSensitiveInputs();
   clearLocalSheetCopy();
   state.offlineMode = false;
-  state.lastSavedSnapshot = "";
+  resetSessionScopedState();
   resetSheetFieldsToDefault();
   updateAuthUI();
 }
@@ -5224,7 +5269,7 @@ function handleGoToCloudLoginFromOffline(event) {
   clearLocalSheetCopy();
   state.offlineMode = false;
   state.user = null;
-  state.lastSavedSnapshot = "";
+  resetSessionScopedState();
   resetSheetFieldsToDefault();
   setAuthMode("login");
   updateAuthUI();
@@ -5270,7 +5315,7 @@ async function handleDeleteAccount(event) {
     clearLocalSheetCopy();
     state.user = null;
     state.offlineMode = false;
-    state.lastSavedSnapshot = "";
+    resetSessionScopedState();
     resetSheetFieldsToDefault();
     updateAuthUI();
     setStatusBanner("Conta e ficha excluídas permanentemente.", "success");
