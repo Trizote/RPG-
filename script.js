@@ -235,6 +235,7 @@ const NUMERIC_BOUNDS = Object.freeze({
 });
 
 const uidWriteQueues = new Map();
+let ignoreAutoScrollSectionUntil = 0;
 
 const state = {
   user: null,
@@ -779,7 +780,6 @@ function applyTicketStatusAutoMessage(ticketOrStatus) {
     ? normalizeTicketStatus(ticketOrStatus)
     : normalizeTicketStatus(ticketOrStatus?.status);
 
-  // "Em espera" só sai quando o chamado for colocado em modo de execução
   if (status === "open") {
     renderTopTicketTimerAndAutoNotice();
     return;
@@ -1142,7 +1142,6 @@ async function handleSupportFormSubmit(event) {
   if (submitBtn) submitBtn.disabled = true;
 
   try {
-    // Ao abrir um novo chamado, limpa mensagens automáticas anteriores para só voltarem conforme este novo chamado
     clearTicketAutoNotice();
 
     const isoNow = new Date(nowMs).toISOString();
@@ -4362,15 +4361,18 @@ function recalculateSkillsTable() {
 }
 
 /* --------------------------------------------------------------------------
-   Feedback Visual de Seção Ativa e Tema por Afinidade de Nen
+   Feedback Visual de Seção Ativa (Sem Auto-Interligação) e Tema por Nen
    -------------------------------------------------------------------------- */
 function getSectionLabelById(sectionId) {
   const found = TRACKED_SECTIONS.find((sec) => sec.id === sectionId);
   return found ? found.label : "Dados do Agente";
 }
 
-function setActiveSectionIndicator(sectionId) {
-  if (!sectionId || state.activeSectionId === sectionId) return;
+function setActiveSectionIndicator(sectionId, options = {}) {
+  if (!sectionId) return;
+  const { fromUserClick = false, syncPresence = false } = options;
+  if (!fromUserClick && Date.now() < ignoreAutoScrollSectionUntil) return;
+
   state.activeSectionId = sectionId;
 
   const indicatorEl = document.getElementById("secao-atual-topo");
@@ -4389,17 +4391,18 @@ function setActiveSectionIndicator(sectionId) {
     }
   });
 
-  if (state.user && !state.offlineMode) {
+  if (syncPresence && state.user && !state.offlineMode) {
     sendPresenceHeartbeat();
   }
 }
 
 function detectCurrentSectionFromScroll() {
+  if (Date.now() < ignoreAutoScrollSectionUntil) return;
   const headerEl = document.querySelector(".topo");
   const headerOffset = (headerEl ? headerEl.offsetHeight : 76) + 28;
   const scrollPos = window.scrollY + headerOffset;
 
-  let currentId = TRACKED_SECTIONS[0].id;
+  let currentId = state.activeSectionId || TRACKED_SECTIONS[0].id;
   for (let i = 0; i < TRACKED_SECTIONS.length; i += 1) {
     const secEl = document.getElementById(TRACKED_SECTIONS[i].id);
     if (!secEl) continue;
@@ -4408,10 +4411,13 @@ function detectCurrentSectionFromScroll() {
     }
   }
 
-  setActiveSectionIndicator(currentId);
+  if (currentId !== state.activeSectionId) {
+    setActiveSectionIndicator(currentId, { fromUserClick: false, syncPresence: false });
+  }
 }
 
 function scheduleScrollSectionCheck() {
+  if (Date.now() < ignoreAutoScrollSectionUntil) return;
   if (state.scrollRafId !== null) return;
   state.scrollRafId = window.requestAnimationFrame(() => {
     state.scrollRafId = null;
@@ -5762,11 +5768,12 @@ function bindEvents() {
     link.addEventListener("click", (ev) => {
       const targetId = link.getAttribute("data-secao-alvo");
       if (!targetId) return;
+      ev.preventDefault();
+      ignoreAutoScrollSectionUntil = Date.now() + 900;
+      setActiveSectionIndicator(targetId, { fromUserClick: true, syncPresence: true });
       const targetEl = document.getElementById(targetId);
       if (targetEl) {
-        ev.preventDefault();
         targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
-        setActiveSectionIndicator(targetId);
       }
     });
   });
@@ -5880,7 +5887,7 @@ document.addEventListener("DOMContentLoaded", () => {
   renderPlayerNoticeBanner();
   renderTopTicketTimerAndAutoNotice();
   updateAuthUI();
-  detectCurrentSectionFromScroll();
+  setActiveSectionIndicator("dados-agente", { fromUserClick: true, syncPresence: false });
   bindEvents();
   initFirebase();
 });
