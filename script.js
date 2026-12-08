@@ -5362,6 +5362,11 @@ async function handleClearCurrentSheet(event) {
     return;
   }
 
+  const gen = state.sessionGen;
+  const boundUser = state.user;
+  const boundOffline = state.offlineMode;
+  const targetUid = boundUser && !boundOffline ? getActiveTargetUid() : "";
+
   state.isDeleting = true;
   const confirmBtn = document.getElementById("sheet-clear-confirm-btn");
   if (confirmBtn) confirmBtn.disabled = true;
@@ -5378,28 +5383,35 @@ async function handleClearCurrentSheet(event) {
     state.lastSavedSnapshot = "";
     hideConfirmationBoxes();
 
-    if (state.user && !state.offlineMode) {
-      const targetUid = getActiveTargetUid();
+    if (boundUser && !boundOffline) {
       if (state.firebaseReady && state.db && state.firebaseModules && targetUid) {
-        const { doc, setDoc } = state.firebaseModules.firestoreMod;
         const emptyPayload = buildSanitizedCloudPayload();
-        await setDoc(doc(state.db, FIRESTORE_COLLECTION, targetUid), emptyPayload);
-        state.lastCloudWriteAt = Date.now();
-        state.lastSavedSnapshot = JSON.stringify(emptyPayload.fields);
-        captureBaselineFields(emptyPayload.fields);
+        await enqueueFirestoreWrite(targetUid, async () => {
+          const { doc, setDoc } = state.firebaseModules.firestoreMod;
+          await setDoc(doc(state.db, FIRESTORE_COLLECTION, targetUid), emptyPayload);
+        });
+        if (gen === state.sessionGen && state.user?.uid === boundUser.uid && !state.offlineMode) {
+          state.lastCloudWriteAt = Date.now();
+          state.lastSavedSnapshot = JSON.stringify(emptyPayload.fields);
+          captureBaselineFields(emptyPayload.fields);
+        }
       }
-      setStatusBanner(
-        isCurrentUserAdmin() && state.adminTargetUid
-          ? `Ficha do UID ${targetUid} apagada na nuvem.`
-          : "Ficha apagada da tela, do navegador e da nuvem. Sua conta continua ativa.",
-        "success"
-      );
-    } else {
+      if (gen === state.sessionGen && state.user?.uid === boundUser.uid && !state.offlineMode) {
+        setStatusBanner(
+          isCurrentUserAdmin() && state.adminTargetUid
+            ? `Ficha do UID ${targetUid} apagada na nuvem.`
+            : "Ficha apagada da tela, do navegador e da nuvem. Sua conta continua ativa.",
+          "success"
+        );
+      }
+    } else if (gen === state.sessionGen) {
       setStatusBanner("Ficha apagada da tela local.", "info");
     }
   } catch (err) {
-    const msg = recordTechnicalError("Excluir Ficha", err);
-    setStatusBanner(msg, "error");
+    if (gen === state.sessionGen) {
+      const msg = recordTechnicalError("Excluir Ficha", err);
+      setStatusBanner(msg, "error");
+    }
   } finally {
     state.isDeleting = false;
     if (confirmBtn) confirmBtn.disabled = false;
@@ -5426,7 +5438,7 @@ async function loadFromFirestore(targetUidOverride = "", isAdminInspectingOther 
     const { doc, getDoc } = state.firebaseModules.firestoreMod;
     const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
     const snap = await getDoc(docRef);
-    if (expectedGen !== state.sessionGen || !state.user) return;
+    if (expectedGen !== state.sessionGen || !state.user || state.offlineMode) return;
 
     if (snap.exists()) {
       const cloudData = snap.data();
@@ -5457,7 +5469,7 @@ async function loadFromFirestore(targetUidOverride = "", isAdminInspectingOther 
       }
     }
   } catch (err) {
-    if (expectedGen !== state.sessionGen) return;
+    if (expectedGen !== state.sessionGen || !state.user || state.offlineMode) return;
     const msg = recordTechnicalError("Carregar Ficha Firestore", err, `Alvo: ${targetUid}`);
     if (!isAdminInspectingOther) {
       const localFallback = readLocalSheetCopyForUser(state.user.uid);
@@ -5547,12 +5559,12 @@ async function persistSheet(showFeedback = false) {
 
   try {
     await enqueueFirestoreWrite(targetUid, async () => {
-      if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid) return;
+      if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) return;
       const { doc, setDoc } = state.firebaseModules.firestoreMod;
       await setDoc(doc(state.db, FIRESTORE_COLLECTION, targetUid), payload);
     });
 
-    if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid) return;
+    if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) return;
     state.lastSavedSnapshot = snapshot;
     captureBaselineFields(payload.fields);
     if (showFeedback) {
@@ -5564,7 +5576,7 @@ async function persistSheet(showFeedback = false) {
       );
     }
   } catch (err) {
-    if (gen !== state.sessionGen) return;
+    if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) return;
     const msg = recordTechnicalError("Salvar Ficha Firestore", err, `Alvo: ${targetUid}`);
     if (showFeedback) {
       setStatusBanner(msg, "error");
