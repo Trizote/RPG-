@@ -117,20 +117,28 @@
         </div>
       </div>
       <nav class="abas" aria-label="Navegação das seções da ficha">
-        <a href="#dados-agente" class="aba-btn aba-btn-ativa" data-secao-alvo="dados-agente">Dados do Agente</a>
-        <a href="#equipamentos-habilidades" class="aba-btn" data-secao-alvo="equipamentos-habilidades">Equipamentos e Habilidades</a>
-        <a href="#historico" class="aba-btn" data-secao-alvo="historico">Histórico</a>
-        <a href="#guilda" class="aba-btn" data-secao-alvo="guilda">Guilda</a>
-        <a href="#privacidade-lgpd" class="aba-btn" data-secao-alvo="privacidade-lgpd">Privacidade (LGPD)</a>
+        <button type="button" class="aba-btn aba-btn-ativa" data-secao-alvo="dados-agente" aria-pressed="true">Dados do Agente</button>
+        <button type="button" class="aba-btn" data-secao-alvo="equipamentos-habilidades" aria-pressed="false">Equipamentos e Habilidades</button>
+        <button type="button" class="aba-btn" data-secao-alvo="historico" aria-pressed="false">Histórico</button>
+        <button type="button" class="aba-btn" data-secao-alvo="guilda" aria-pressed="false">Guilda</button>
+        <button type="button" class="aba-btn" data-secao-alvo="privacidade-lgpd" aria-pressed="false">Privacidade (LGPD)</button>
         <button type="button" id="btn-abrir-suporte" class="aba-btn">Suporte</button>
         <button type="button" id="btn-save-sheet" class="aba-btn aba-btn-destaque">Salvar Ficha</button>
         <button type="button" id="btn-voltar-entrada" class="aba-btn">Trocar Acesso / Sair</button>
       </nav>
     </header>
 
+    <aside id="site-release-notes-banner" class="site-release-notes-banner" role="region" aria-label="Nota de atualizações do site" hidden></aside>
+
+    <section id="admin-uid-bar" hidden aria-label="Prompt de Comando do Administrador"></section>
+
+    <aside id="player-admin-notice-banner" role="status" aria-live="polite" hidden></aside>
+
     <main class="container">
 
       <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+      <div id="debug-error-box" role="alert" hidden></div>
 
       <!-- Painel de Sessão Ativa (Firebase ou Offline/Local) -->
       <section id="login-firebase" class="secao">
@@ -233,13 +241,24 @@
         </div>
       </section>
 
+      <!-- Caixa Exclusiva do Administrador: Chamados de Suporte Recebidos -->
+      <section id="admin-support-inbox-section" class="secao" hidden aria-label="Chamados de suporte recebidos">
+        <div class="card">
+          <div class="card-header roxo">Chamados de Suporte Recebidos (Administrador)</div>
+          <div class="admin-online-toolbar">
+            <span id="admin-support-resumo" class="texto-nen">Aguardando consulta de chamados...</span>
+            <button type="button" id="btn-atualizar-suporte-admin" class="btn-arkan btn-azul btn-mini">Atualizar Chamados</button>
+          </div>
+          <div id="admin-support-lista" class="guilda-loja-lista"></div>
+        </div>
+      </section>
+
       <!-- ==========================================
            ABA 1: DADOS DO AGENTE
       =========================================== -->
-      <section id="dados-agente" class="secao">
+      <section id="dados-agente" class="secao secao-aba secao-interna-isolada">
         <h2 class="titulo-secao">Dados do Agente</h2>
 
-        <!-- Cabeçalho de Identificação -->
         <div class="grid-identificacao">
           <div class="campo-box roxo">
             <label for="nome">Nome:</label>
@@ -247,10 +266,8 @@
           </div>
         </div>
 
-        <!-- Status, Defesa, Atributos e Afinidade de Nen -->
         <div class="grid-principal">
 
-          <!-- Coluna 1: Vida, Pontos de Esforço, Sanidade e Medo -->
           <div class="coluna-status">
             <div class="card card-auto-status">
               <label class="toggle-auto-status">
@@ -312,7 +329,6 @@
             </div>
           </div>
 
-          <!-- Coluna 2: Defesa, Esquiva, Bloqueio, Deslocamento -->
           <div class="coluna-defesa">
             <div class="card">
               <div class="card-header azul">Defesa</div>
@@ -343,7 +359,6 @@
             </div>
           </div>
 
-          <!-- Coluna 3: Atributos, Anotações, NV/XP/Rank -->
           <div class="coluna-atributos">
             <div class="card">
               <div class="card-header azul">Atributos</div>
@@ -369,7 +384,6 @@
             </div>
           </div>
 
-          <!-- Coluna 4: Afinidade de Nen -->
           <div class="coluna-nen">
             <div class="card">
               <div class="card-header azul">Afinidade de Nen</div>
@@ -387,7 +401,6 @@
                 </select>
               </div>
 
-              <!-- Hexágono Visual Interativo de Nen -->
               <div class="nen-hex-box" aria-label="Diagrama hexagonal de eficiência de Nen">
                 <svg viewBox="0 0 320 265" class="nen-hex-svg" role="img" aria-label="Hexágono de Nen com eficiências">
                   <polygon points="160,36 254,88 254,182 160,234 66,182 66,88" class="nen-hex-poligono"></polygon>
@@ -521,9 +534,7 @@
           </div>
         </div>
 
-        <!-- Perícias e Ataques -->
         <div class="grid-pericias-ataques">
-          <!-- Tabela de Perícias -->
           <div class="card">
             <div class="card-header roxo-escuro">Perícias</div>
             <div id="alerta-sobrecarga-pericias" class="alerta-sobrecarga" role="status" aria-live="polite" hidden>
@@ -776,7 +787,6 @@
             </div>
           </div>
 
-          <!-- Tabela de Ataques -->
           <div class="card">
             <div class="card-header roxo-vivo">Ataques</div>
             <div class="tabela-scroll">
@@ -800,30 +810,9 @@
                     <td><input type="text" placeholder="1d8"></td>
                     <td><input type="text" placeholder="19/x2"></td>
                   </tr>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                  </tr>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                  </tr>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                  </tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td></tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td></tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td><td><input type="text"></td></tr>
                 </tbody>
               </table>
             </div>
@@ -834,11 +823,10 @@
       <!-- ==========================================
            ABA 2: EQUIPAMENTOS E HABILIDADES
       =========================================== -->
-      <section id="equipamentos-habilidades" class="secao">
+      <section id="equipamentos-habilidades" class="secao secao-aba secao-interna-isolada" hidden>
         <h2 class="titulo-secao">Equipamentos e Habilidades</h2>
 
         <div class="grid-equip-hab">
-          <!-- Coluna Equipamentos -->
           <div class="card">
             <div class="card-header azul">Equipamentos</div>
             <div class="barra-carga" id="barra-carga-container">
@@ -885,42 +873,16 @@
                   </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="number" value="0"></td>
-                    <td><input type="number" value="0"></td>
-                  </tr>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="number" value="0"></td>
-                    <td><input type="number" value="0"></td>
-                  </tr>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="number" value="0"></td>
-                    <td><input type="number" value="0"></td>
-                  </tr>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="number" value="0"></td>
-                    <td><input type="number" value="0"></td>
-                  </tr>
-                  <tr>
-                    <td><input type="text"></td>
-                    <td><input type="text"></td>
-                    <td><input type="number" value="0"></td>
-                    <td><input type="number" value="0"></td>
-                  </tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="number" value="0"></td><td><input type="number" value="0"></td></tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="number" value="0"></td><td><input type="number" value="0"></td></tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="number" value="0"></td><td><input type="number" value="0"></td></tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="number" value="0"></td><td><input type="number" value="0"></td></tr>
+                  <tr><td><input type="text"></td><td><input type="text"></td><td><input type="number" value="0"></td><td><input type="number" value="0"></td></tr>
                 </tbody>
               </table>
             </div>
           </div>
 
-          <!-- Coluna Proficiências e Catálogo de Habilidades (Hatsu) e Princípios -->
           <div class="coluna-hab">
             <div class="card">
               <div class="card-header roxo">Proficiências</div>
@@ -954,7 +916,7 @@
       <!-- ==========================================
            ABA 3: HISTÓRICO
       =========================================== -->
-      <section id="historico" class="secao">
+      <section id="historico" class="secao secao-aba secao-interna-isolada" hidden>
         <h2 class="titulo-secao">Histórico do Agente</h2>
 
         <div class="grid-historico">
@@ -1009,7 +971,7 @@
       <!-- ==========================================
            ABA 4: GUILDA
       =========================================== -->
-      <section id="guilda" class="secao">
+      <section id="guilda" class="secao secao-aba secao-interna-isolada" hidden>
         <h2 class="titulo-secao">Guilda</h2>
 
         <div class="grid-guilda">
@@ -1039,7 +1001,6 @@
             </div>
           </div>
 
-          <!-- Loja e Banco da Guilda -->
           <div class="card">
             <div class="card-header roxo">Loja &amp; Banco da Guilda</div>
             <p class="texto-nen">
@@ -1060,7 +1021,7 @@
       <!-- ==========================================
            TRANSPARÊNCIA, RETENÇÃO E LGPD
       =========================================== -->
-      <section id="privacidade-lgpd" class="secao">
+      <section id="privacidade-lgpd" class="secao secao-aba secao-interna-isolada" hidden>
         <h2 class="titulo-secao">Privacidade, Retenção de Dados e LGPD</h2>
 
         <div class="card">

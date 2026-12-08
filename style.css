@@ -498,6 +498,15 @@ body {
   scroll-margin-top: 120px;
 }
 
+/* Isolamento das seções internas: cada aba abre separada */
+.secao-interna-isolada {
+  margin-bottom: 12px;
+}
+
+.secao-interna-isolada[hidden] {
+  display: none !important;
+}
+
 .titulo-secao {
   font-size: clamp(1.02rem, 3vw, 1.25rem);
   font-weight: 800;
@@ -1823,6 +1832,10 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
   .guilda-loja-item button,
   .card-auto-status {
     display: none !important;
+  }
+
+  .secao-interna-isolada {
+    display: block !important;
   }
 
   .container {
