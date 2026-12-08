@@ -46,7 +46,6 @@ const STORAGE_KEYS = Object.freeze({
   SUPPORT_TICKETS: "ordem_de_arkan_support_tickets_v1"
 });
 
-// Coloque aqui APENAS os itens da atualização mais recente (não acumule versões antigas)
 const SITE_RELEASE_NOTE = Object.freeze({
   version: "2026-12-07-v3",
   title: "Novidades da Atualização",
@@ -246,6 +245,8 @@ function createDefaultAccountSlots() {
 }
 
 const state = {
+  sessionGen: 0,
+  isSwitchingSession: false,
   user: null,
   offlineMode: false,
   firebaseReady: false,
@@ -298,9 +299,29 @@ const state = {
   accountSlots: createDefaultAccountSlots()
 };
 
+function bumpSessionGeneration() {
+  state.sessionGen += 1;
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  stopNoticeRealtimeListener();
+  stopPresenceHeartbeat();
+  return state.sessionGen;
+}
+
 function resetSessionScopedState() {
   state.accountSlots = createDefaultAccountSlots();
   state.supportTickets = [];
+  state.adminInboxTickets = [];
+  state.lastAbilityFeedback = createSafeRecord();
+  state.adminTargetUid = "";
+  state.adminDraftUid = "";
+  state.adminReadOnly = false;
+  state.adminActiveCommand = "";
+  state.adminAllCommandsActive = false;
+  state.adminDiffText = "";
+  state.adminDraftJson = "";
   state.ticketAutoNotice = null;
   if (state.ticketAutoNoticeTimer) {
     clearTimeout(state.ticketAutoNoticeTimer);
@@ -312,9 +333,11 @@ function resetSessionScopedState() {
     state.noticeExpiryTimer = null;
   }
   state.lastSavedSnapshot = "";
+  state.lastCloudWriteAt = 0;
   captureBaselineFields(createSafeRecord());
   try {
     sessionStorage.removeItem(STORAGE_KEYS.SUPPORT_TICKETS);
+    sessionStorage.removeItem(STORAGE_KEYS.ADMIN_TARGET_UID);
   } catch {
     // Ignora falha de storage
   }
@@ -322,6 +345,7 @@ function resetSessionScopedState() {
   renderUserSupportTickets();
   renderTopTicketTimerAndAutoNotice();
   renderPlayerNoticeBanner();
+  renderAdminSupportInbox([]);
 }
 
 function isForbiddenKey(key) {
@@ -1308,7 +1332,7 @@ function parsePresenceFromFields(fieldsObj) {
 }
 
 async function sendPresenceHeartbeat() {
-  if (!state.user || !state.user.uid || state.offlineMode) return;
+  if (!state.user || !state.user.uid || state.offlineMode || state.isSwitchingSession) return;
   if (!state.firebaseReady || !state.db || !state.firebaseModules) return;
   if (document.visibilityState === "hidden") return;
 
@@ -2770,7 +2794,7 @@ function stopNoticeRealtimeListener() {
 
 function startNoticeRealtimeListener(targetUid) {
   const cleanUid = sanitizeTargetUid(targetUid);
-  if (!cleanUid || !state.user || state.offlineMode || !state.firebaseReady || !state.db || !state.firebaseModules) {
+  if (!cleanUid || !state.user || state.offlineMode || state.isSwitchingSession || !state.firebaseReady || !state.db || !state.firebaseModules) {
     stopNoticeRealtimeListener();
     return;
   }
@@ -2785,12 +2809,16 @@ function startNoticeRealtimeListener(targetUid) {
   if (typeof onSnapshot !== "function") return;
 
   const docRef = doc(state.db, FIRESTORE_COLLECTION, cleanUid);
+  const boundGen = state.sessionGen;
+  const boundAuthUid = state.user.uid;
   state.listenedNoticeUid = cleanUid;
 
   state.noticeUnsubscribe = onSnapshot(
     docRef,
     (snap) => {
-      if (!state.user || state.offlineMode) return;
+      if (boundGen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) {
+        return;
+      }
       const fields = snap.exists() ? snap.data()?.fields : null;
       const nextNotice = parseActiveNoticeFromFields(fields);
       const changed = !isSameNoticeState(state.activeNotice, nextNotice);
@@ -2833,6 +2861,7 @@ function startNoticeRealtimeListener(targetUid) {
       }
     },
     (err) => {
+      if (boundGen !== state.sessionGen || !state.user) return;
       recordTechnicalError("Listener Tempo Real (onSnapshot)", err, `UID alvo: ${cleanUid}`);
     }
   );
@@ -4097,6 +4126,7 @@ async function handleAdminLoadTargetUid(rawUidOverride) {
     return;
   }
 
+  const gen = state.sessionGen;
   state.adminDraftUid = uid;
   state.adminTargetUid = uid;
   saveAdminTargetUidToStorage(uid);
@@ -4106,7 +4136,7 @@ async function handleAdminLoadTargetUid(rawUidOverride) {
   startNoticeRealtimeListener(uid);
   appendAdminLog(`Ficha carregada do UID ${uid}`);
   setStatusBanner(`Carregando ficha do UID ${uid}...`, "info");
-  await loadFromFirestore(uid, uid !== state.user.uid);
+  await loadFromFirestore(uid, uid !== state.user.uid, gen);
   renderAdminCommandFunctionsBelow();
 }
 
@@ -4114,6 +4144,7 @@ async function handleAdminReturnToOwnSheet(event) {
   if (event && event.isTrusted === false) return;
   if (!state.user || !state.user.uid) return;
 
+  const gen = state.sessionGen;
   state.adminTargetUid = "";
   state.adminDraftUid = "";
   saveAdminTargetUidToStorage("");
@@ -4122,7 +4153,7 @@ async function handleAdminReturnToOwnSheet(event) {
   startNoticeRealtimeListener(state.user.uid);
   appendAdminLog("Retornou para a própria ficha do Admin");
   setStatusBanner("Voltando para a sua própria ficha...", "info");
-  await loadFromFirestore(state.user.uid, false);
+  await loadFromFirestore(state.user.uid, false, gen);
   renderAdminCommandFunctionsBelow();
 }
 
@@ -5054,6 +5085,8 @@ async function initFirebase() {
     if (!state._authListenerAttached) {
       state._authListenerAttached = true;
       onAuthStateChanged(auth, async (user) => {
+        const gen = bumpSessionGeneration();
+        state.isSwitchingSession = true;
         try {
           if (user) {
             state.user = user;
@@ -5067,10 +5100,13 @@ async function initFirebase() {
             state.adminDraftUid = savedTarget;
 
             updateAuthUI();
+            if (gen !== state.sessionGen) return;
+
+            state.isSwitchingSession = false;
             const targetUid = getActiveTargetUid();
             startNoticeRealtimeListener(targetUid);
             startPresenceHeartbeat();
-            await loadFromFirestore(targetUid, Boolean(savedTarget && savedTarget !== user.uid));
+            await loadFromFirestore(targetUid, Boolean(savedTarget && savedTarget !== user.uid), gen);
           } else {
             state.user = null;
             resetSessionScopedState();
@@ -5078,10 +5114,15 @@ async function initFirebase() {
             updateAuthUI();
           }
         } catch (authStateErr) {
+          if (gen !== state.sessionGen) return;
           const msg = recordTechnicalError("Estado de Autenticação", authStateErr);
           setStatusBanner(msg, "error");
           if (!state.user) {
             setEntradaStatus(msg);
+          }
+        } finally {
+          if (gen === state.sessionGen) {
+            state.isSwitchingSession = false;
           }
         }
       });
@@ -5154,6 +5195,7 @@ async function handleAuthSubmit(event) {
   }
 
   if (submitBtn) submitBtn.disabled = true;
+  state.isSwitchingSession = true;
   setEntradaStatus(state.authMode === "register" ? "Criando conta..." : "Entrando...");
 
   try {
@@ -5184,18 +5226,15 @@ async function handleAuthSubmit(event) {
     );
     setEntradaStatus(msg);
   } finally {
+    state.isSwitchingSession = false;
     if (submitBtn) submitBtn.disabled = false;
   }
 }
 
 function handleEnterOfflineMode(event) {
   if (event && event.isTrusted === false) return;
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-  stopNoticeRealtimeListener();
-  stopPresenceHeartbeat();
+  bumpSessionGeneration();
+  state.isSwitchingSession = false;
   clearAuthSensitiveInputs();
   state.user = null;
   state.offlineMode = true;
@@ -5211,15 +5250,15 @@ function handleEnterOfflineMode(event) {
 
 async function handleLogout(event) {
   if (event && event.isTrusted === false) return;
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-  stopNoticeRealtimeListener();
-  stopPresenceHeartbeat();
+  bumpSessionGeneration();
+  state.isSwitchingSession = true;
   clearAuthSensitiveInputs();
   clearLocalSheetCopy();
   state.offlineMode = false;
+  state.user = null;
+  resetSessionScopedState();
+  resetSheetFieldsToDefault();
+  updateAuthUI();
 
   try {
     const authApi = await initFirebase();
@@ -5228,13 +5267,10 @@ async function handleLogout(event) {
     }
   } catch (err) {
     recordTechnicalError("Logout Firebase", err);
+  } finally {
+    state.isSwitchingSession = false;
+    setStatusBanner("Você saiu da conta.", "info");
   }
-
-  state.user = null;
-  resetSessionScopedState();
-  resetSheetFieldsToDefault();
-  updateAuthUI();
-  setStatusBanner("Você saiu da conta.", "info");
 }
 
 function handleBackToEntryScreen(event) {
@@ -5243,12 +5279,8 @@ function handleBackToEntryScreen(event) {
     handleLogout(event);
     return;
   }
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-  stopNoticeRealtimeListener();
-  stopPresenceHeartbeat();
+  bumpSessionGeneration();
+  state.isSwitchingSession = false;
   clearAuthSensitiveInputs();
   clearLocalSheetCopy();
   state.offlineMode = false;
@@ -5259,12 +5291,8 @@ function handleBackToEntryScreen(event) {
 
 function handleGoToCloudLoginFromOffline(event) {
   if (event && event.isTrusted === false) return;
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-  stopNoticeRealtimeListener();
-  stopPresenceHeartbeat();
+  bumpSessionGeneration();
+  state.isSwitchingSession = false;
   clearAuthSensitiveInputs();
   clearLocalSheetCopy();
   state.offlineMode = false;
@@ -5297,12 +5325,8 @@ async function handleDeleteAccount(event) {
     const currentUser = state.auth.currentUser;
     const uid = currentUser.uid;
 
-    if (state.saveTimer) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
-    }
-    stopNoticeRealtimeListener();
-    stopPresenceHeartbeat();
+    bumpSessionGeneration();
+    state.isSwitchingSession = true;
 
     if (state.firebaseReady && state.db && state.firebaseModules) {
       const { doc, deleteDoc } = state.firebaseModules.firestoreMod;
@@ -5323,6 +5347,7 @@ async function handleDeleteAccount(event) {
     const msg = recordTechnicalError("Excluir Conta Firebase", err);
     setStatusBanner(msg, "error");
   } finally {
+    state.isSwitchingSession = false;
     state.isDeleting = false;
     if (confirmBtn) confirmBtn.disabled = false;
   }
@@ -5381,12 +5406,12 @@ async function handleClearCurrentSheet(event) {
   }
 }
 
-async function loadFromFirestore(targetUidOverride = "", isAdminInspectingOther = false) {
-  if (!state.user || state.offlineMode) return;
+async function loadFromFirestore(targetUidOverride = "", isAdminInspectingOther = false, expectedGen = state.sessionGen) {
+  if (!state.user || state.offlineMode || expectedGen !== state.sessionGen) return;
   const targetUid = sanitizeTargetUid(targetUidOverride) || state.user.uid;
 
   if (!state.firebaseReady || !state.db || !state.firebaseModules) {
-    if (!isAdminInspectingOther) {
+    if (!isAdminInspectingOther && expectedGen === state.sessionGen) {
       const localFallback = readLocalSheetCopyForUser(state.user.uid);
       if (localFallback) {
         applySheetData(localFallback);
@@ -5401,6 +5426,7 @@ async function loadFromFirestore(targetUidOverride = "", isAdminInspectingOther 
     const { doc, getDoc } = state.firebaseModules.firestoreMod;
     const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
     const snap = await getDoc(docRef);
+    if (expectedGen !== state.sessionGen || !state.user) return;
 
     if (snap.exists()) {
       const cloudData = snap.data();
@@ -5431,6 +5457,7 @@ async function loadFromFirestore(targetUidOverride = "", isAdminInspectingOther 
       }
     }
   } catch (err) {
+    if (expectedGen !== state.sessionGen) return;
     const msg = recordTechnicalError("Carregar Ficha Firestore", err, `Alvo: ${targetUid}`);
     if (!isAdminInspectingOther) {
       const localFallback = readLocalSheetCopyForUser(state.user.uid);
@@ -5452,7 +5479,7 @@ async function persistSheet(showFeedback = false) {
     return;
   }
 
-  if (!state.user || state.offlineMode) {
+  if (!state.user || state.offlineMode || state.isSwitchingSession) {
     if (showFeedback) {
       setStatusBanner(
         state.offlineMode
@@ -5475,6 +5502,8 @@ async function persistSheet(showFeedback = false) {
     return;
   }
 
+  const gen = state.sessionGen;
+  const boundAuthUid = state.user.uid;
   const payload = buildSanitizedCloudPayload();
   const snapshot = JSON.stringify(payload.fields);
 
@@ -5491,7 +5520,7 @@ async function persistSheet(showFeedback = false) {
 
   const targetUid = getActiveTargetUid();
   if (!targetUid) return;
-  const isAdminInspectingOther = Boolean(isCurrentUserAdmin() && targetUid !== state.user.uid);
+  const isAdminInspectingOther = Boolean(isCurrentUserAdmin() && targetUid !== boundAuthUid);
 
   if (!isAdminInspectingOther) {
     writeLocalSheetCopy(payload);
@@ -5518,10 +5547,12 @@ async function persistSheet(showFeedback = false) {
 
   try {
     await enqueueFirestoreWrite(targetUid, async () => {
+      if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid) return;
       const { doc, setDoc } = state.firebaseModules.firestoreMod;
       await setDoc(doc(state.db, FIRESTORE_COLLECTION, targetUid), payload);
     });
 
+    if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid) return;
     state.lastSavedSnapshot = snapshot;
     captureBaselineFields(payload.fields);
     if (showFeedback) {
@@ -5533,6 +5564,7 @@ async function persistSheet(showFeedback = false) {
       );
     }
   } catch (err) {
+    if (gen !== state.sessionGen) return;
     const msg = recordTechnicalError("Salvar Ficha Firestore", err, `Alvo: ${targetUid}`);
     if (showFeedback) {
       setStatusBanner(msg, "error");
@@ -5543,7 +5575,7 @@ async function persistSheet(showFeedback = false) {
 }
 
 function scheduleAutoSave(delayMs = 1500) {
-  if (isInspectionReadOnlyActive()) return;
+  if (isInspectionReadOnlyActive() || state.isSwitchingSession) return;
   if (!state.user || state.offlineMode) return;
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
@@ -5880,8 +5912,10 @@ function bindEvents() {
         clearTimeout(state.saveTimer);
         state.saveTimer = null;
       }
-      persistSheet(false);
-    } else if (document.visibilityState === "visible" && state.user && !state.offlineMode) {
+      if (!state.isSwitchingSession && state.user && !state.offlineMode) {
+        persistSheet(false);
+      }
+    } else if (document.visibilityState === "visible" && state.user && !state.offlineMode && !state.isSwitchingSession) {
       sendPresenceHeartbeat();
       if (isCurrentUserAdmin()) {
         refreshAdminOnlineUsersTable();
