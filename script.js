@@ -287,7 +287,7 @@ function getOrCreateSessionId() {
           return String(parsed.sessionId);
         }
       } catch {
-        // Se for formato antigo em string, rotaciona para isolar a guia atual
+        // Rotaciona se formato inválido
       }
     }
 
@@ -415,9 +415,9 @@ function resetIsolatedSessionState(options = {}) {
   state.adminTargetUid = "";
   state.adminRecentUids = [];
   state.adminReadOnly = false;
-  state.adminLogs = [];
   state.adminActiveCommand = "";
   state.adminAllCommandsActive = false;
+  state.adminLogs = [];
   state.adminDraftUid = "";
   state.adminDraftNoticeText = "";
   state.adminDraftNoticeMinutes = MAX_NOTICE_MINUTES;
@@ -5386,11 +5386,12 @@ async function initFirebase() {
     const db = firestoreMod.getFirestore(app);
 
     try {
-      if (authMod.setPersistence && authMod.browserSessionPersistence) {
-        await authMod.setPersistence(auth, authMod.browserSessionPersistence);
+      const persistence = authMod.browserLocalPersistence || authMod.browserSessionPersistence;
+      if (authMod.setPersistence && persistence) {
+        await authMod.setPersistence(auth, persistence);
       }
     } catch {
-      // Fallback caso o ambiente não suporte browserSessionPersistence
+      // Fallback caso o ambiente não suporte persistência local
     }
 
     state.auth = auth;
@@ -5403,15 +5404,18 @@ async function initFirebase() {
 
       const prevUid = state.user ? state.user.uid : "";
       const nextUid = user ? user.uid : "";
+      const isSameSessionUser = Boolean(user && prevUid && prevUid === nextUid && !state.offlineMode);
 
-      if (prevUid !== nextUid) {
-        resetIsolatedSessionState({ keepOffline: false, rotateSessionId: true });
+      if (!isSameSessionUser && (prevUid !== nextUid || state.offlineMode)) {
+        resetIsolatedSessionState({ keepOffline: false, rotateSessionId: Boolean(prevUid && nextUid && prevUid !== nextUid) });
       }
 
       state.user = user || null;
       if (state.user) {
         state.offlineMode = false;
-        state.activeSectionId = "dados-agente";
+        if (!isSameSessionUser) {
+          state.activeSectionId = "dados-agente";
+        }
         clearAuthSensitiveInputs();
         setEntradaStatus("");
         updateAuthUI();
@@ -5428,12 +5432,14 @@ async function initFirebase() {
         const effectiveUid = isAdmin && savedTarget ? savedTarget : state.user.uid;
         startNoticeRealtimeListener(effectiveUid);
 
-        const localData = !isAdmin || !savedTarget ? loadLocalData() : null;
-        if (localData) {
-          applySheetData(localData);
-        }
+        if (!isSameSessionUser) {
+          const localData = !isAdmin || !savedTarget ? loadLocalData() : null;
+          if (localData) {
+            applySheetData(localData);
+          }
 
-        await loadFromFirestore(effectiveUid, Boolean(isAdmin && savedTarget && savedTarget !== state.user.uid));
+          await loadFromFirestore(effectiveUid, Boolean(isAdmin && savedTarget && savedTarget !== state.user.uid));
+        }
       } else {
         stopPresenceHeartbeat();
         stopNoticeRealtimeListener();
@@ -6035,14 +6041,14 @@ function bindEvents() {
     });
   }
 
+  const goCloudBtn = document.getElementById("btn-ir-login-nuvem");
+  if (goCloudBtn) {
+    goCloudBtn.addEventListener("click", handleGoToCloudLoginFromOffline);
+  }
+
   const returnEntryBtn = document.getElementById("btn-voltar-entrada");
   if (returnEntryBtn) {
     returnEntryBtn.addEventListener("click", handleReturnToEntryScreen);
-  }
-
-  const offlineToLoginBtn = document.getElementById("offline-ir-login-btn");
-  if (offlineToLoginBtn) {
-    offlineToLoginBtn.addEventListener("click", handleGoToCloudLoginFromOffline);
   }
 
   const logoutBtn = document.getElementById("auth-logout-btn");
@@ -6050,49 +6056,7 @@ function bindEvents() {
     logoutBtn.addEventListener("click", handleLogout);
   }
 
-  const clearSheetBtn = document.getElementById("btn-apagar-ficha");
-  if (clearSheetBtn) {
-    clearSheetBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      setClearSheetConfirmVisible(true);
-    });
-  }
-
-  const confirmClearSheetBtn = document.getElementById("btn-confirmar-apagar-ficha");
-  if (confirmClearSheetBtn) {
-    confirmClearSheetBtn.addEventListener("click", handleClearSheetData);
-  }
-
-  const cancelClearSheetBtn = document.getElementById("btn-cancelar-apagar-ficha");
-  if (cancelClearSheetBtn) {
-    cancelClearSheetBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      setClearSheetConfirmVisible(false);
-    });
-  }
-
-  const openDeleteBtn = document.getElementById("auth-delete-account-btn");
-  if (openDeleteBtn) {
-    openDeleteBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      setDeleteConfirmVisible(true);
-    });
-  }
-
-  const confirmDeleteBtn = document.getElementById("auth-confirm-delete-btn");
-  if (confirmDeleteBtn) {
-    confirmDeleteBtn.addEventListener("click", handleDeleteAccount);
-  }
-
-  const cancelDeleteBtn = document.getElementById("auth-cancel-delete-btn");
-  if (cancelDeleteBtn) {
-    cancelDeleteBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      setDeleteConfirmVisible(false);
-    });
-  }
-
-  const saveBtn = document.getElementById("btn-salvar-ficha");
+  const saveBtn = document.getElementById("btn-salvar-nuvem");
   if (saveBtn) {
     saveBtn.addEventListener("click", (event) => {
       if (event && event.isTrusted === false) return;
@@ -6100,81 +6064,171 @@ function bindEvents() {
     });
   }
 
-  const exportJsonBtn = document.getElementById("btn-exportar-json-usuario");
-  if (exportJsonBtn) {
-    exportJsonBtn.addEventListener("click", handleUserExportJson);
+  const clearSheetBtn = document.getElementById("btn-excluir-ficha");
+  if (clearSheetBtn) {
+    clearSheetBtn.addEventListener("click", (event) => {
+      if (event && event.isTrusted === false) return;
+      if (isInspectionReadOnlyActive()) {
+        setStatusBanner("Desative 'Somente leitura' antes de excluir a ficha.", "warning");
+        return;
+      }
+      if (state.offlineMode || !state.user) {
+        handleClearSheetData(event);
+        return;
+      }
+      setClearSheetConfirmVisible(true);
+    });
   }
 
-  const importJsonInput = document.getElementById("input-importar-json-usuario");
-  if (importJsonInput) {
-    importJsonInput.addEventListener("change", handleUserImportJsonFile);
+  const cancelClearSheetBtn = document.getElementById("btn-cancelar-excluir-ficha");
+  if (cancelClearSheetBtn) {
+    cancelClearSheetBtn.addEventListener("click", () => setClearSheetConfirmVisible(false));
   }
 
-  const printBtn = document.getElementById("btn-imprimir-ficha");
-  if (printBtn) {
-    printBtn.addEventListener("click", () => window.print());
+  const confirmClearSheetBtn = document.getElementById("btn-confirmar-excluir-ficha");
+  if (confirmClearSheetBtn) {
+    confirmClearSheetBtn.addEventListener("click", handleClearSheetData);
   }
 
-  const slotSelectEl = document.getElementById("ficha-slot-select");
-  if (slotSelectEl) {
-    slotSelectEl.addEventListener("change", () => {
-      handleSwitchAccountSlot(slotSelectEl.value);
+  const deleteAccountBtn = document.getElementById("auth-delete-btn");
+  if (deleteAccountBtn) {
+    deleteAccountBtn.addEventListener("click", (event) => {
+      if (event && event.isTrusted === false) return;
+      setDeleteConfirmVisible(true);
+    });
+  }
+
+  const cancelDeleteBtn = document.getElementById("auth-cancel-delete-btn");
+  if (cancelDeleteBtn) {
+    cancelDeleteBtn.addEventListener("click", () => setDeleteConfirmVisible(false));
+  }
+
+  const confirmDeleteBtn = document.getElementById("auth-confirm-delete-btn");
+  if (confirmDeleteBtn) {
+    confirmDeleteBtn.addEventListener("click", handleDeleteAccount);
+  }
+
+  const lgpdAcceptBtn = document.getElementById("lgpd-aceitar");
+  if (lgpdAcceptBtn) {
+    lgpdAcceptBtn.addEventListener("click", aceitarLgpdBanner);
+  }
+
+  const slotSelect = document.getElementById("ficha-slot-select");
+  if (slotSelect) {
+    slotSelect.addEventListener("change", (event) => {
+      if (event && event.isTrusted === false) return;
+      handleSwitchAccountSlot(slotSelect.value);
     });
   }
 
   const newSlotBtn = document.getElementById("btn-nova-ficha-slot");
   if (newSlotBtn) {
-    newSlotBtn.addEventListener("click", handleCreateNewAccountSlot);
+    newSlotBtn.addEventListener("click", (event) => {
+      if (event && event.isTrusted === false) return;
+      handleCreateNewAccountSlot();
+    });
   }
 
-  const deleteSlotBtn = document.getElementById("btn-excluir-ficha-slot");
-  if (deleteSlotBtn) {
-    deleteSlotBtn.addEventListener("click", handleDeleteCurrentAccountSlot);
+  const delSlotBtn = document.getElementById("btn-remover-ficha-slot");
+  if (delSlotBtn) {
+    delSlotBtn.addEventListener("click", (event) => {
+      if (event && event.isTrusted === false) return;
+      handleDeleteCurrentAccountSlot();
+    });
   }
 
-  const addHabBtn = document.getElementById("btn-adicionar-habilidade");
-  if (addHabBtn) {
-    addHabBtn.addEventListener("click", handleAddNenAbility);
+  const autoCalcCheck = document.getElementById("auto-calc-status");
+  if (autoCalcCheck) {
+    autoCalcCheck.addEventListener("change", () => {
+      recalculateSkillsTable();
+      scheduleAutoSave();
+    });
+  }
+
+  const sumIntCheck = document.getElementById("somar-intelecto");
+  if (sumIntCheck) {
+    sumIntCheck.addEventListener("change", () => {
+      recalculateSkillsTable();
+      scheduleAutoSave();
+    });
+  }
+
+  const exportJsonBtn = document.getElementById("btn-exportar-json");
+  if (exportJsonBtn) {
+    exportJsonBtn.addEventListener("click", handleUserExportJson);
+  }
+
+  const importJsonBtn = document.getElementById("btn-importar-json");
+  const importJsonInput = document.getElementById("input-importar-json");
+  if (importJsonBtn && importJsonInput) {
+    importJsonBtn.addEventListener("click", () => {
+      if (isInspectionReadOnlyActive()) {
+        setStatusBanner("Desative 'Somente leitura' antes de importar uma ficha.", "warning");
+        return;
+      }
+      importJsonInput.click();
+    });
+    importJsonInput.addEventListener("change", handleUserImportJsonFile);
+  }
+
+  const printPdfBtn = document.getElementById("btn-imprimir-pdf");
+  if (printPdfBtn) {
+    printPdfBtn.addEventListener("click", () => {
+      window.print();
+    });
+  }
+
+  const addAbilityBtn = document.getElementById("btn-adicionar-habilidade");
+  if (addAbilityBtn) {
+    addAbilityBtn.addEventListener("click", handleAddNenAbility);
   }
 
   const nenNodes = document.querySelectorAll(".nen-node[data-nen-node]");
-  nenNodes.forEach((node) => {
-    node.addEventListener("click", () => {
+  nenNodes.forEach((nodeEl) => {
+    nodeEl.addEventListener("click", () => {
       if (isInspectionReadOnlyActive()) return;
-      const cat = node.dataset.nenNode;
+      const clickedCat = nodeEl.dataset.nenNode || "";
       const selectEl = document.getElementById("categoria-principal-nen");
-      if (selectEl && cat) {
-        selectEl.value = cat;
-        applyNenCategoryTheme(cat);
+      if (selectEl && NEN_LABELS[clickedCat]) {
+        selectEl.value = NEN_LABELS[clickedCat];
+        syncNenCategoryFromSelect();
         scheduleAutoSave();
+      } else {
+        updateNenHexagonDiagram(clickedCat);
       }
     });
   });
 
-  const spendCoinsBtn = document.getElementById("btn-gastar-moedas");
-  if (spendCoinsBtn) {
-    spendCoinsBtn.addEventListener("click", () => {
-      const valEl = document.getElementById("guilda-gasto-valor");
-      const reasonEl = document.getElementById("guilda-gasto-motivo");
-      const val = Math.trunc(Number(valEl?.value) || 0);
-      if (val <= 0) {
-        setStatusBanner("Informe um valor positivo de moedas para gastar.", "warning");
-        return;
-      }
-      const reason = sanitizeSingleLine(reasonEl?.value || "Despesa na Guilda", 80) || "Despesa na Guilda";
-      if (spendGuildCoins(val, reason)) {
-        if (valEl) valEl.value = "";
-        if (reasonEl) reasonEl.value = "";
+  const guildSpendBtn = document.getElementById("btn-guilda-gastar");
+  if (guildSpendBtn) {
+    guildSpendBtn.addEventListener("click", () => {
+      const valInput = document.getElementById("guilda-gasto-valor");
+      const reasonInput = document.getElementById("guilda-gasto-motivo");
+      const amount = Number(valInput?.value || 0);
+      const reason = sanitizeSingleLine(reasonInput?.value || "Gasto na Guilda", 80) || "Gasto na Guilda";
+      if (spendGuildCoins(amount, reason)) {
+        if (valInput) valInput.value = "";
+        if (reasonInput) reasonInput.value = "";
       }
     });
   }
 
-  const openSupportBtn = document.getElementById("btn-abrir-suporte");
-  if (openSupportBtn) {
-    openSupportBtn.addEventListener("click", openSupportModal);
+  const refreshOnlineBtn = document.getElementById("btn-atualizar-online");
+  if (refreshOnlineBtn) {
+    refreshOnlineBtn.addEventListener("click", () => {
+      refreshAdminOnlineUsersTable();
+    });
   }
 
-  const closeSupportBtn = document.getElementById("btn-fechar-suporte");
+  const openSupportBtns = document.querySelectorAll('[data-open-support="true"]');
+  openSupportBtns.forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      if (event && event.isTrusted === false) return;
+      openSupportModal();
+    });
+  });
+
+  const closeSupportBtn = document.getElementById("suporte-fechar-btn");
   if (closeSupportBtn) {
     closeSupportBtn.addEventListener("click", closeSupportModal);
   }
@@ -6193,87 +6247,86 @@ function bindEvents() {
     supportForm.addEventListener("submit", handleSupportFormSubmit);
   }
 
-  const copySupportBtn = document.getElementById("btn-copiar-suporte");
-  if (copySupportBtn) {
-    copySupportBtn.addEventListener("click", handleCopySupportDiagnostic);
-  }
-
-  const refreshOnlineBtn = document.getElementById("btn-atualizar-online");
-  if (refreshOnlineBtn) {
-    refreshOnlineBtn.addEventListener("click", refreshAdminOnlineUsersTable);
-  }
-
-  const lgpdBtn = document.getElementById("lgpd-accept-btn");
-  if (lgpdBtn) {
-    lgpdBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      aceitarLgpdBanner();
-    });
-  }
-
-  const nenCategorySelect = document.getElementById("categoria-principal-nen");
-  if (nenCategorySelect) {
-    nenCategorySelect.addEventListener("change", () => {
-      syncNenCategoryFromSelect();
-    });
+  const copySupportDiagBtn = document.getElementById("suporte-copiar-diag-btn");
+  if (copySupportDiagBtn) {
+    copySupportDiagBtn.addEventListener("click", handleCopySupportDiagnostic);
   }
 
   const mainEl = document.querySelector("main.container");
   if (mainEl) {
-    mainEl.addEventListener("input", (event) => {
+    const onSheetMutate = (event) => {
+      if (event && event.isTrusted === false) return;
       const target = event.target;
       if (!target || target.closest("#login-firebase")) return;
-      if (isInspectionReadOnlyActive()) return;
-      if (target.id === "categoria-principal-nen") {
-        syncNenCategoryFromSelect();
+      if (
+        target.id === "hab-nome-input" ||
+        target.id === "hab-tipo-input" ||
+        target.id === "hab-custo-input" ||
+        target.id === "hab-desc-input" ||
+        target.id === "guilda-gasto-valor" ||
+        target.id === "guilda-gasto-motivo" ||
+        target.id === "suporte-mensagem"
+      ) {
+        return;
       }
-      recalculateSkillsTable();
-      scheduleAutoSave();
-    });
 
-    mainEl.addEventListener("change", (event) => {
-      const target = event.target;
-      if (!target || target.closest("#login-firebase")) return;
-      if (isInspectionReadOnlyActive()) return;
+      if (isInspectionReadOnlyActive()) {
+        setStatusBanner("Ficha em modo somente leitura pelo administrador.", "warning");
+        return;
+      }
+
       if (target.id === "categoria-principal-nen") {
         syncNenCategoryFromSelect();
       }
+
       recalculateSkillsTable();
+      syncAdminQuickInputsFromSheet();
       scheduleAutoSave();
-    });
+    };
+
+    mainEl.addEventListener("input", onSheetMutate);
+    mainEl.addEventListener("change", onSheetMutate);
   }
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
-      if (state.saveTimer && state.user && !state.offlineMode && !isInspectionReadOnlyActive()) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-        saveToFirestore(false);
+      if (state.user && !state.offlineMode) {
+        const data = collectSheetData();
+        saveLocalData(data);
+        if (!isInspectionReadOnlyActive() && !state.isDeleting && !state.isSaving) {
+          saveToFirestore(false);
+        }
       }
     } else if (document.visibilityState === "visible") {
-      if (state.user && !state.offlineMode) {
-        sendPresenceHeartbeat();
-        startNoticeRealtimeListener(getActiveTargetUid());
-      }
-      renderSiteReleaseNotesBanner();
-      renderTopTicketHud();
       if (pruneExpiredNoticeInMemory()) {
         renderPlayerNoticeBanner();
         renderAdminCommandFunctionsBelow();
       }
+      renderSiteReleaseNotesBanner();
+      renderTopTicketHud();
+      if (state.user && !state.offlineMode) {
+        sendPresenceHeartbeat();
+        const isAdmin = isCurrentUserAdmin();
+        const effectiveUid = isAdmin && state.adminTargetUid ? state.adminTargetUid : state.user.uid;
+        startNoticeRealtimeListener(effectiveUid);
+        if (isAdmin) {
+          refreshAdminOnlineUsersTable();
+          refreshAdminSupportInbox();
+        }
+      }
     }
   });
 
-  window.addEventListener("pagehide", () => {
+  window.addEventListener("beforeunload", () => {
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
     stopPresenceHeartbeat();
     stopNoticeRealtimeListener();
     if (state.ticketClockTimer) {
       clearInterval(state.ticketClockTimer);
       state.ticketClockTimer = null;
-    }
-    if (state.saveTimer) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
     }
     if (state.noticeExpiryTimer) {
       clearTimeout(state.noticeExpiryTimer);
@@ -6283,22 +6336,10 @@ function bindEvents() {
       clearTimeout(state.ticketAutoNoticeTimer);
       state.ticketAutoNoticeTimer = null;
     }
-  });
-
-  window.addEventListener("online", () => {
-    setStatusBanner("Conexão com a internet restabelecida.", "success");
-    if (state.user && !state.offlineMode) {
-      sendPresenceHeartbeat();
-      startNoticeRealtimeListener(getActiveTargetUid());
+    if (state.user && !state.offlineMode && !isInspectionReadOnlyActive() && !state.isDeleting) {
+      const data = collectSheetData();
+      saveLocalData(data);
     }
-  });
-
-  window.addEventListener("offline", () => {
-    const msg = recordTechnicalError("Rede do Navegador", {
-      code: "offline-browser",
-      message: "O navegador ficou sem conexão com a internet."
-    });
-    setStatusBanner(msg, "warning");
   });
 }
 
@@ -6309,19 +6350,26 @@ document.addEventListener("DOMContentLoaded", () => {
   initConsoleSecurityGuard();
   initGlobalErrorHandlers();
   hardenExternalLinks();
-  clearAuthSensitiveInputs();
+  ensureErrorDiagnosticBox();
+  ensureSiteReleaseNotesBannerElement();
+  ensurePlayerNoticeBannerElement();
+  ensureAdminBarElement();
+  ensureAdminSupportInboxElement();
+  ensureTopTicketHudElement();
   captureInitialControlDefaults();
   loadSupportTicketsLocal();
   renderGuildShopCatalog();
+  syncSlotDropdownUI();
+  parseAbilitiesFromHiddenInput();
   renderNenAbilitiesList();
   renderUserSupportTickets();
   renderTopTicketHud();
-  startTicketLiveClock();
-  syncSlotDropdownUI();
-  setLgpdBannerVisibility(true);
-  bindEvents();
   recalculateSkillsTable();
   syncNenCategoryFromSelect();
+  setActiveSectionIndicator("dados-agente");
+  bindEvents();
+  startTicketLiveClock();
+  updatePasswordVisibilityUI();
   updateAuthUI();
   updateScreenAccess();
   initFirebase();
