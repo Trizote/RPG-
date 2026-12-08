@@ -15,9 +15,7 @@
    + Modo Administrador por UID (exclusivo) + Recado por UID e para Todos (/todos)
    + Comando /removertodos para limpar avisos de todos os usuários de uma vez
    + Entrega em Tempo Real (onSnapshot) sem recarregar a página + Fila Segura
-   + Canal de Suporte + ntfy.sh + Estados em Espera / Executando + Cronômetros ao Vivo
-   + Timer Animado no Topo (Dados do Agente) + Mensagens Automáticas (30 min em Concluído)
-   + Tabela de Usuários Online + Chamados (Em espera / Executando / Concluir / Excluir)
+   + Canal de Suporte + Tabela de Usuários Online + Chamados (Concluir / Excluir)
    Criador: Lucas Ramalho Gavasso Trizote
    ========================================================================== */
 
@@ -32,27 +30,24 @@ const FIREBASE_CONFIG = Object.freeze({
   appId: "1:937768309919:web:d2af2a5247b4465ed97eaa"
 });
 
-const NTFY_CONFIG = Object.freeze({
-  baseUrl: "https://ntfy.sh",
-  topic: "arkan-chamados-9x8k2p"
-});
-
 const STORAGE_KEYS = Object.freeze({
   LOCAL_SHEET: "ordem_de_arkan_agente_v1",
   COOKIE_CONSENT: "ordem_de_arkan_lgpd_v1",
   ADMIN_TARGET_UID: "ordem_de_arkan_admin_target_uid_v1",
   ADMIN_RECENT_UIDS: "ordem_de_arkan_admin_recent_uids_v1",
-  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v3",
+  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v1",
   SUPPORT_TICKETS: "ordem_de_arkan_support_tickets_v1"
 });
 
 const SITE_RELEASE_NOTE = Object.freeze({
-  version: "2026-12-07-v3",
+  version: "2026-12-03-fix-save-diagnostico",
   title: "Novidades da Atualização",
   subtitle: "Dezembro de 2026",
   items: Object.freeze([
-    "Guias e seções independentes: sem troca ou interligação automática ao rolar a tela.",
-    "Nota de atualizações exibida corretamente na sessão com dispensa por versão."
+    "Correção na verificação inicial de login e persistência de sessão para garantir salvamento na nuvem.",
+    "Novo painel de diagnóstico detalhado de erros (código Firebase, UID, rede e falhas internas).",
+    "Mensagens do administrador em tempo real sem precisar recarregar a página.",
+    "Canal de Suporte e caixa de chamados (concluir/excluir) para o administrador."
   ])
 });
 
@@ -65,7 +60,6 @@ const SUPPORT_FIELD_KEY = "id:suporte_chamados_meta";
 const MAX_ACCOUNT_SLOTS = 8;
 const MAX_NOTICE_HOURS = 24;
 const MAX_NOTICE_MINUTES = MAX_NOTICE_HOURS * 60;
-const COMPLETED_NOTICE_DURATION_MS = 30 * 60 * 1000;
 const MAX_RECENT_UIDS = 6;
 const MAX_ADMIN_LOGS = 25;
 const OVERLOAD_SKILL_PENALTY = -5;
@@ -235,22 +229,10 @@ const NUMERIC_BOUNDS = Object.freeze({
 
 const uidWriteQueues = new Map();
 
-function createDefaultAccountSlots() {
-  return {
-    activeSlotId: "slot-1",
-    slots: {
-      "slot-1": { name: "Agente Principal", fields: createSafeRecord() }
-    }
-  };
-}
-
 const state = {
-  sessionGen: 0,
-  isSwitchingSession: false,
   user: null,
   offlineMode: false,
   firebaseReady: false,
-  _authListenerAttached: false,
   auth: null,
   db: null,
   firebaseModules: null,
@@ -261,10 +243,10 @@ const state = {
   cookieConsentAccepted: false,
   activeSectionId: "dados-agente",
   nenCategory: "",
+  scrollRafId: null,
   themeRafId: null,
   saveTimer: null,
   heartbeatTimer: null,
-  ticketClockTimer: null,
   isSaving: false,
   isDeleting: false,
   isSubmittingSupport: false,
@@ -290,63 +272,16 @@ const state = {
   adminDiffText: "",
   activeNotice: null,
   noticeExpiryTimer: null,
-  ticketAutoNotice: null,
-  ticketAutoNoticeTimer: null,
   nenAbilities: [],
   lastAbilityFeedback: createSafeRecord(),
   supportTickets: [],
-  adminInboxTickets: [],
-  accountSlots: createDefaultAccountSlots()
+  accountSlots: {
+    activeSlotId: "slot-1",
+    slots: {
+      "slot-1": { name: "Agente Principal", fields: createSafeRecord() }
+    }
+  }
 };
-
-function bumpSessionGeneration() {
-  state.sessionGen += 1;
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-  stopNoticeRealtimeListener();
-  stopPresenceHeartbeat();
-  return state.sessionGen;
-}
-
-function resetSessionScopedState() {
-  state.accountSlots = createDefaultAccountSlots();
-  state.supportTickets = [];
-  state.adminInboxTickets = [];
-  state.lastAbilityFeedback = createSafeRecord();
-  state.adminTargetUid = "";
-  state.adminDraftUid = "";
-  state.adminReadOnly = false;
-  state.adminActiveCommand = "";
-  state.adminAllCommandsActive = false;
-  state.adminDiffText = "";
-  state.adminDraftJson = "";
-  state.ticketAutoNotice = null;
-  if (state.ticketAutoNoticeTimer) {
-    clearTimeout(state.ticketAutoNoticeTimer);
-    state.ticketAutoNoticeTimer = null;
-  }
-  state.activeNotice = null;
-  if (state.noticeExpiryTimer) {
-    clearTimeout(state.noticeExpiryTimer);
-    state.noticeExpiryTimer = null;
-  }
-  state.lastSavedSnapshot = "";
-  state.lastCloudWriteAt = 0;
-  captureBaselineFields(createSafeRecord());
-  try {
-    sessionStorage.removeItem(STORAGE_KEYS.SUPPORT_TICKETS);
-    sessionStorage.removeItem(STORAGE_KEYS.ADMIN_TARGET_UID);
-  } catch {
-    // Ignora falha de storage
-  }
-  syncSlotDropdownUI();
-  renderUserSupportTickets();
-  renderTopTicketTimerAndAutoNotice();
-  renderPlayerNoticeBanner();
-  renderAdminSupportInbox([]);
-}
 
 function isForbiddenKey(key) {
   return typeof key !== "string" || FORBIDDEN_KEYS.includes(key.toLowerCase());
@@ -694,333 +629,12 @@ async function patchDocumentFieldsSafe(targetUid, mutateFieldsFn, deleteKeys = [
 }
 
 /* --------------------------------------------------------------------------
-   Notificações ntfy.sh ao Abrir Chamado
-   -------------------------------------------------------------------------- */
-async function sendNewTicketNtfyNotification(ticket) {
-  const baseUrl = sanitizeSingleLine(NTFY_CONFIG.baseUrl || "https://ntfy.sh", 120).replace(/\/+$/, "");
-  const topic = sanitizeSingleLine(NTFY_CONFIG.topic || "", 120).replace(/^\/+|\/+$/g, "");
-  if (!baseUrl || !topic || !ticket) return;
-
-  const endpoint = `${baseUrl}/${encodeURIComponent(topic)}`;
-  const agentName = sanitizeSingleLine(document.getElementById("nome")?.value || "", 50);
-  const whoLabel = agentName ? `${agentName} (${ticket.uid})` : ticket.uid;
-  const bodyText = `[${ticket.subject}] de ${whoLabel}: ${ticket.message}`.slice(0, 900);
-
-  try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Title": "Novo Chamado - Ordem de Arkan",
-        "Priority": "high",
-        "Tags": "ticket,sos"
-      },
-      body: bodyText
-    });
-    if (!res.ok) {
-      await fetch(endpoint, {
-        method: "POST",
-        body: bodyText
-      });
-    }
-  } catch {
-    try {
-      await fetch(endpoint, {
-        method: "POST",
-        body: bodyText
-      });
-    } catch {
-      // Falha de rede ao notificar ntfy não bloqueia o chamado
-    }
-  }
-}
-
-/* --------------------------------------------------------------------------
-   Estados, Cronômetros no Topo (Dados do Agente) e Mensagens Automáticas
-   -------------------------------------------------------------------------- */
-function normalizeTicketStatus(rawStatus) {
-  if (rawStatus === "waiting") return "waiting";
-  if (rawStatus === "running") return "running";
-  if (rawStatus === "done") return "done";
-  return "open";
-}
-
-function formatTicketStatusLabel(status) {
-  if (status === "waiting") return "EM ESPERA";
-  if (status === "running") return "EXECUTANDO";
-  if (status === "done") return "CONCLUÍDO";
-  return "EM ABERTO";
-}
-
-function getTicketStatusBadgeClass(status) {
-  if (status === "waiting") return "chamado-status-badge chamado-status-waiting";
-  if (status === "running") return "chamado-status-badge chamado-status-running";
-  if (status === "done") return "chamado-status-badge chamado-status-done";
-  return "chamado-status-badge chamado-status-open";
-}
-
-function parseIsoToMs(isoStr) {
-  if (typeof isoStr !== "string" || !isoStr.trim()) return 0;
-  const ms = Date.parse(isoStr);
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-function computeTicketLiveDurationsMs(ticket, nowMs = Date.now()) {
-  const status = normalizeTicketStatus(ticket?.status);
-  const createdMs = parseIsoToMs(ticket?.createdAt);
-  const statusChangedMs = parseIsoToMs(ticket?.statusChangedAt) || createdMs;
-
-  let waitMs = Math.max(0, Math.trunc(Number(ticket?.waitElapsedMs) || 0));
-  let runMs = Math.max(0, Math.trunc(Number(ticket?.runElapsedMs) || 0));
-
-  if (statusChangedMs > 0 && nowMs > statusChangedMs) {
-    const activeDelta = nowMs - statusChangedMs;
-    if (status === "open" || status === "waiting") {
-      waitMs += activeDelta;
-    } else if (status === "running") {
-      runMs += activeDelta;
-    }
-  }
-
-  return { waitMs, runMs, status };
-}
-
-function formatDurationClock(ms) {
-  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
-  const hours = Math.floor(totalSec / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-
-  if (hours > 0) {
-    return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  return `${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
-}
-
-function transitionTicketToStatus(ticket, nextStatus, nowMs = Date.now()) {
-  const cleanNext = normalizeTicketStatus(nextStatus);
-  const { waitMs, runMs } = computeTicketLiveDurationsMs(ticket, nowMs);
-  const isoNow = new Date(nowMs).toISOString();
-
-  return {
-    ...ticket,
-    status: cleanNext,
-    waitElapsedMs: waitMs,
-    runElapsedMs: runMs,
-    statusChangedAt: isoNow,
-    completedAt: cleanNext === "done" ? (ticket?.completedAt || isoNow) : ""
-  };
-}
-
-function getTicketStatusAutoMessage(status) {
-  if (status === "waiting") return "Seu chamado está em espera.";
-  if (status === "running") return "Seu chamado está em execução.";
-  if (status === "done") return "Seu chamado foi concluído.";
-  return "";
-}
-
-function clearTicketAutoNotice() {
-  state.ticketAutoNotice = null;
-  if (state.ticketAutoNoticeTimer) {
-    clearTimeout(state.ticketAutoNoticeTimer);
-    state.ticketAutoNoticeTimer = null;
-  }
-  renderTopTicketTimerAndAutoNotice();
-}
-
-function applyTicketStatusAutoMessage(ticketOrStatus) {
-  const status = typeof ticketOrStatus === "string"
-    ? normalizeTicketStatus(ticketOrStatus)
-    : normalizeTicketStatus(ticketOrStatus?.status);
-
-  if (status === "open") {
-    renderTopTicketTimerAndAutoNotice();
-    return;
-  }
-
-  if (state.ticketAutoNoticeTimer) {
-    clearTimeout(state.ticketAutoNoticeTimer);
-    state.ticketAutoNoticeTimer = null;
-  }
-
-  if (status === "waiting" || status === "running") {
-    state.ticketAutoNotice = {
-      status,
-      text: getTicketStatusAutoMessage(status),
-      expiresAt: null
-    };
-  } else if (status === "done") {
-    const expiresAt = Date.now() + COMPLETED_NOTICE_DURATION_MS;
-    state.ticketAutoNotice = {
-      status: "done",
-      text: getTicketStatusAutoMessage("done"),
-      expiresAt
-    };
-    state.ticketAutoNoticeTimer = setTimeout(() => {
-      state.ticketAutoNoticeTimer = null;
-      if (state.ticketAutoNotice && state.ticketAutoNotice.status === "done") {
-        state.ticketAutoNotice = null;
-        renderTopTicketTimerAndAutoNotice();
-      }
-    }, COMPLETED_NOTICE_DURATION_MS + 250);
-  }
-
-  renderTopTicketTimerAndAutoNotice();
-}
-
-function ensureTopTicketHudElement() {
-  if (document.getElementById("top-ticket-hud-box")) return;
-  const dadosAgenteSec = document.getElementById("dados-agente");
-  const mainEl = document.querySelector("main.container");
-  const anchorParent = mainEl || (dadosAgenteSec && dadosAgenteSec.parentNode);
-  if (!anchorParent) return;
-
-  if (!document.getElementById("ticket-hud-anim-style")) {
-    const styleEl = document.createElement("style");
-    styleEl.id = "ticket-hud-anim-style";
-    styleEl.textContent = `
-      @keyframes arkanHudSlidePulse {
-        0% { transform: translateY(-3px); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.45); }
-        50% { box-shadow: 0 0 14px 2px rgba(56, 189, 248, 0.25); }
-        100% { transform: translateY(0); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
-      }
-      @keyframes arkanDotBlink {
-        0%, 100% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.35; transform: scale(0.82); }
-      }
-      .arkan-ticket-hud-anim {
-        animation: arkanHudSlidePulse 2.2s ease-in-out infinite;
-      }
-      .arkan-ticket-dot-anim {
-        display: inline-block;
-        width: 9px;
-        height: 9px;
-        border-radius: 50%;
-        background: #38bdf8;
-        margin-right: 6px;
-        animation: arkanDotBlink 1.2s ease-in-out infinite;
-      }
-    `;
-    document.head.appendChild(styleEl);
-  }
-
-  const box = document.createElement("div");
-  box.id = "top-ticket-hud-box";
-  box.className = "arkan-ticket-hud-anim";
-  box.hidden = true;
-  box.style.cssText = [
-    "margin: 0 0 12px",
-    "padding: 10px 14px",
-    "border-radius: 10px",
-    "border: 1px solid rgba(56, 189, 248, 0.55)",
-    "background: linear-gradient(90deg, rgba(15, 29, 46, 0.96), rgba(22, 41, 63, 0.96))",
-    "color: #f0f9ff",
-    "font-size: 13px"
-  ].join(";");
-
-  if (dadosAgenteSec && dadosAgenteSec.parentNode === anchorParent) {
-    anchorParent.insertBefore(box, dadosAgenteSec);
-  } else {
-    anchorParent.prepend(box);
-  }
-}
-
-function renderTopTicketTimerAndAutoNotice() {
-  ensureTopTicketHudElement();
-  const box = document.getElementById("top-ticket-hud-box");
-  if (!box) return;
-
-  const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
-  if (!hasSession) {
-    box.hidden = true;
-    return;
-  }
-
-  if (state.ticketAutoNotice && state.ticketAutoNotice.expiresAt && Date.now() >= state.ticketAutoNotice.expiresAt) {
-    state.ticketAutoNotice = null;
-  }
-
-  const activeTicket = Array.isArray(state.supportTickets)
-    ? state.supportTickets.find((t) => t && t.status !== "done")
-    : null;
-
-  const autoNotice = state.ticketAutoNotice;
-
-  if (!activeTicket && !autoNotice) {
-    box.hidden = true;
-    box.innerHTML = "";
-    return;
-  }
-
-  box.hidden = false;
-  box.innerHTML = "";
-
-  if (activeTicket) {
-    const { waitMs, runMs, status } = computeTicketLiveDurationsMs(activeTicket, Date.now());
-    const topLine = document.createElement("div");
-    topLine.style.cssText = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;";
-
-    const leftPart = document.createElement("span");
-    const dot = document.createElement("span");
-    dot.className = "arkan-ticket-dot-anim";
-    const label = document.createElement("strong");
-    label.textContent = `Dados do Agente · Chamado [${formatTicketStatusLabel(status)}]`;
-    leftPart.appendChild(dot);
-    leftPart.appendChild(label);
-
-    const timerPart = document.createElement("span");
-    timerPart.style.cssText = "font-family: monospace; font-size: 12px; color: #bae6fd;";
-    timerPart.textContent = `⏳ Espera: ${formatDurationClock(waitMs)} | ⚙️ Execução: ${formatDurationClock(runMs)}`;
-
-    topLine.appendChild(leftPart);
-    topLine.appendChild(timerPart);
-    box.appendChild(topLine);
-  }
-
-  if (autoNotice && autoNotice.text) {
-    const noticeLine = document.createElement("div");
-    noticeLine.style.cssText = [
-      "margin-top: 8px",
-      "padding: 8px 10px",
-      "border-radius: 7px",
-      "font-weight: 600",
-      autoNotice.status === "waiting"
-        ? "background: rgba(120, 68, 16, 0.55); border: 1px solid rgba(251, 191, 36, 0.55); color: #fde68a;"
-        : autoNotice.status === "running"
-          ? "background: rgba(14, 74, 110, 0.6); border: 1px solid rgba(56, 189, 248, 0.6); color: #e0f2fe;"
-          : "background: rgba(20, 83, 65, 0.6); border: 1px solid rgba(52, 211, 153, 0.6); color: #d1fae5;"
-    ].join(";");
-
-    if (autoNotice.status === "done" && autoNotice.expiresAt) {
-      const minsLeft = Math.max(1, Math.ceil((autoNotice.expiresAt - Date.now()) / 60000));
-      noticeLine.textContent = `${autoNotice.text} (visível por mais ~${minsLeft} min)`;
-    } else {
-      noticeLine.textContent = autoNotice.text;
-    }
-
-    box.appendChild(noticeLine);
-  }
-}
-
-function startTicketLiveClock() {
-  if (state.ticketClockTimer) return;
-  state.ticketClockTimer = setInterval(() => {
-    renderTopTicketTimerAndAutoNotice();
-
-    const hasOpenOrActive =
-      state.supportTickets.some((t) => t.status !== "done") ||
-      state.adminInboxTickets.some((t) => t.status !== "done");
-    if (!hasOpenOrActive) return;
-
-    renderUserSupportTickets();
-    if (isCurrentUserAdmin() && state.adminInboxTickets.length > 0) {
-      renderAdminSupportInbox(state.adminInboxTickets);
-    }
-  }, 1000);
-}
-
-/* --------------------------------------------------------------------------
    Canal de Suporte ao Usuário + Resumo de Diagnóstico Seguro
    -------------------------------------------------------------------------- */
+function normalizeTicketStatus(rawStatus) {
+  return rawStatus === "done" ? "done" : "open";
+}
+
 function setSupportStatus(message, type = "info") {
   const el = document.getElementById("suporte-status");
   if (!el) return;
@@ -1030,72 +644,10 @@ function setSupportStatus(message, type = "info") {
   el.hidden = !clean;
 }
 
-function renderUserSupportTickets() {
-  const listEl = document.getElementById("suporte-meus-chamados");
-  if (!listEl) return;
-
-  listEl.innerHTML = "";
-  const tickets = Array.isArray(state.supportTickets) ? state.supportTickets : [];
-
-  if (!tickets.length) {
-    const empty = document.createElement("p");
-    empty.className = "texto-nen";
-    empty.textContent = "Nenhum chamado aberto ainda.";
-    listEl.appendChild(empty);
-    return;
-  }
-
-  const nowMs = Date.now();
-  tickets.forEach((t) => {
-    const { waitMs, runMs, status } = computeTicketLiveDurationsMs(t, nowMs);
-    const row = document.createElement("div");
-    row.className = "guilda-loja-item";
-
-    const info = document.createElement("div");
-    info.style.cssText = "color: #eaf4f6; line-height: 1.45; width: 100%;";
-
-    const badge = document.createElement("span");
-    badge.className = getTicketStatusBadgeClass(status);
-    badge.textContent = formatTicketStatusLabel(status);
-
-    const title = document.createElement("strong");
-    title.textContent = `[${t.subject}]`;
-
-    const br = document.createElement("br");
-    const msg = document.createElement("span");
-    msg.textContent = t.message;
-    msg.style.cssText = "color: #d8e2eb; word-break: break-word;";
-
-    const timers = document.createElement("div");
-    timers.className = "chamado-timers-linha";
-
-    const waitSpan = document.createElement("span");
-    waitSpan.className = "chamado-timer-espera";
-    waitSpan.textContent = `⏳ Em espera: ${formatDurationClock(waitMs)}`;
-
-    const runSpan = document.createElement("span");
-    runSpan.className = "chamado-timer-execucao";
-    runSpan.textContent = `⚙️ Executando: ${formatDurationClock(runMs)}`;
-
-    timers.appendChild(waitSpan);
-    timers.appendChild(runSpan);
-
-    info.appendChild(badge);
-    info.appendChild(title);
-    info.appendChild(br);
-    info.appendChild(msg);
-    info.appendChild(timers);
-
-    row.appendChild(info);
-    listEl.appendChild(row);
-  });
-}
-
 function openSupportModal() {
   const modal = document.getElementById("suporte-modal");
   if (!modal) return;
   setSupportStatus("");
-  renderUserSupportTickets();
   modal.hidden = false;
   const msgEl = document.getElementById("suporte-mensagem");
   if (msgEl) {
@@ -1130,14 +682,7 @@ function buildSupportDiagnosticSummary() {
 
 function persistSupportTicketsLocal() {
   try {
-    const ownerUid = state.user && state.user.uid ? state.user.uid : "offline";
-    sessionStorage.setItem(
-      STORAGE_KEYS.SUPPORT_TICKETS,
-      JSON.stringify({
-        uid: ownerUid,
-        tickets: state.supportTickets.slice(0, 15)
-      })
-    );
+    sessionStorage.setItem(STORAGE_KEYS.SUPPORT_TICKETS, JSON.stringify(state.supportTickets.slice(0, 15)));
   } catch {
     // Ignora falha de storage
   }
@@ -1148,29 +693,18 @@ function loadSupportTicketsLocal() {
     const raw = sessionStorage.getItem(STORAGE_KEYS.SUPPORT_TICKETS);
     if (!raw) return;
     const parsed = JSON.parse(raw);
-    const expectedUid = state.user && state.user.uid ? state.user.uid : "offline";
-    if (!parsed || typeof parsed !== "object" || parsed.uid !== expectedUid) {
-      state.supportTickets = [];
-      renderUserSupportTickets();
-      renderTopTicketTimerAndAutoNotice();
-      return;
+    if (Array.isArray(parsed)) {
+      state.supportTickets = parsed.slice(0, 15).map((item, idx) => ({
+        id: sanitizeSingleLine(String(item?.id || `sup-local-${idx}`), 64),
+        subject: sanitizeSingleLine(String(item?.subject || "Geral"), 80) || "Geral",
+        message: sanitizeText(String(item?.message || ""), 1500).trim(),
+        mode: sanitizeSingleLine(String(item?.mode || "online"), 20),
+        uid: sanitizeSingleLine(String(item?.uid || "offline"), 128),
+        status: normalizeTicketStatus(item?.status),
+        createdAt: sanitizeSingleLine(String(item?.createdAt || ""), 40),
+        completedAt: sanitizeSingleLine(String(item?.completedAt || ""), 40)
+      }));
     }
-    const items = Array.isArray(parsed.tickets) ? parsed.tickets : [];
-    state.supportTickets = items.slice(0, 15).map((item, idx) => ({
-      id: sanitizeSingleLine(String(item?.id || `sup-local-${idx}`), 64),
-      subject: sanitizeSingleLine(String(item?.subject || "Geral"), 80) || "Geral",
-      message: sanitizeText(String(item?.message || ""), 1500).trim(),
-      mode: sanitizeSingleLine(String(item?.mode || "online"), 20),
-      uid: sanitizeSingleLine(String(item?.uid || expectedUid), 128),
-      status: normalizeTicketStatus(item?.status),
-      createdAt: sanitizeSingleLine(String(item?.createdAt || ""), 40),
-      statusChangedAt: sanitizeSingleLine(String(item?.statusChangedAt || item?.createdAt || ""), 40),
-      waitElapsedMs: Math.max(0, Math.trunc(Number(item?.waitElapsedMs) || 0)),
-      runElapsedMs: Math.max(0, Math.trunc(Number(item?.runElapsedMs) || 0)),
-      completedAt: sanitizeSingleLine(String(item?.completedAt || ""), 40)
-    }));
-    renderUserSupportTickets();
-    renderTopTicketTimerAndAutoNotice();
   } catch {
     // Ignora falha de storage
   }
@@ -1207,9 +741,6 @@ async function handleSupportFormSubmit(event) {
   if (submitBtn) submitBtn.disabled = true;
 
   try {
-    clearTicketAutoNotice();
-
-    const isoNow = new Date(nowMs).toISOString();
     const ticket = {
       id: `sup-${nowMs}-${Math.floor(Math.random() * 100000)}`,
       subject,
@@ -1217,10 +748,7 @@ async function handleSupportFormSubmit(event) {
       mode: state.user ? "online" : "offline",
       uid: currentUid,
       status: "open",
-      createdAt: isoNow,
-      statusChangedAt: isoNow,
-      waitElapsedMs: 0,
-      runElapsedMs: 0,
+      createdAt: new Date(nowMs).toISOString(),
       completedAt: ""
     };
 
@@ -1232,10 +760,6 @@ async function handleSupportFormSubmit(event) {
     });
     state.supportTickets = Array.from(byId.values()).slice(0, 15);
     persistSupportTicketsLocal();
-    renderUserSupportTickets();
-    renderTopTicketTimerAndAutoNotice();
-
-    sendNewTicketNtfyNotification(ticket);
 
     if (state.user && !state.offlineMode && state.firebaseReady && state.db && state.firebaseModules) {
       try {
@@ -1255,8 +779,8 @@ async function handleSupportFormSubmit(event) {
 
     const msgEl = document.getElementById("suporte-mensagem");
     if (msgEl) msgEl.value = "";
-    setSupportStatus("Chamado aberto! Acompanhe em tempo real o tempo em espera e em execução abaixo.", "success");
-    setStatusBanner("Chamado enviado ao suporte e notificação disparada.", "success");
+    setSupportStatus("Solicitação de suporte registrada! Você também pode copiar o diagnóstico abaixo.", "success");
+    setStatusBanner("Mensagem enviada para o registro de suporte.", "success");
   } finally {
     state.isSubmittingSupport = false;
     if (submitBtn) submitBtn.disabled = false;
@@ -1332,7 +856,7 @@ function parsePresenceFromFields(fieldsObj) {
 }
 
 async function sendPresenceHeartbeat() {
-  if (!state.user || !state.user.uid || state.offlineMode || state.isSwitchingSession) return;
+  if (!state.user || !state.user.uid || state.offlineMode) return;
   if (!state.firebaseReady || !state.db || !state.firebaseModules) return;
   if (document.visibilityState === "hidden") return;
 
@@ -1478,7 +1002,7 @@ async function refreshAdminOnlineUsersTable() {
 }
 
 /* --------------------------------------------------------------------------
-   Chamados de Suporte Recebidos (Em espera / Executando / Concluir / Excluir)
+   Chamados de Suporte Recebidos (Concluir / Excluir - Administrador)
    -------------------------------------------------------------------------- */
 function parseSupportTicketsFromFields(fieldsObj, fallbackUid = "") {
   if (!fieldsObj || typeof fieldsObj !== "object") return [];
@@ -1492,57 +1016,32 @@ function parseSupportTicketsFromFields(fieldsObj, fallbackUid = "") {
     return parsed
       .slice(0, 15)
       .filter((item) => item && typeof item === "object")
-      .map((item, idx) => {
-        const createdAt = sanitizeSingleLine(String(item.createdAt || ""), 40);
-        return {
-          id: sanitizeSingleLine(String(item.id || `sup-${fallbackUid}-${idx}`), 64),
-          subject: sanitizeSingleLine(String(item.subject || "Geral"), 80) || "Geral",
-          message: sanitizeText(String(item.message || ""), 1500).trim(),
-          uid: sanitizeTargetUid(String(item.uid || fallbackUid)) || fallbackUid || "N/A",
-          ownerDocUid: sanitizeTargetUid(fallbackUid) || sanitizeTargetUid(String(item.uid || "")),
-          mode: sanitizeSingleLine(String(item.mode || "online"), 20),
-          status: normalizeTicketStatus(item.status),
-          createdAt,
-          statusChangedAt: sanitizeSingleLine(String(item.statusChangedAt || createdAt), 40),
-          waitElapsedMs: Math.max(0, Math.trunc(Number(item.waitElapsedMs) || 0)),
-          runElapsedMs: Math.max(0, Math.trunc(Number(item.runElapsedMs) || 0)),
-          completedAt: sanitizeSingleLine(String(item.completedAt || ""), 40)
-        };
-      })
+      .map((item, idx) => ({
+        id: sanitizeSingleLine(String(item.id || `sup-${fallbackUid}-${idx}`), 64),
+        subject: sanitizeSingleLine(String(item.subject || "Geral"), 80) || "Geral",
+        message: sanitizeText(String(item.message || ""), 1500).trim(),
+        uid: sanitizeTargetUid(String(item.uid || fallbackUid)) || fallbackUid || "N/A",
+        ownerDocUid: sanitizeTargetUid(fallbackUid) || sanitizeTargetUid(String(item.uid || "")),
+        mode: sanitizeSingleLine(String(item.mode || "online"), 20),
+        status: normalizeTicketStatus(item.status),
+        createdAt: sanitizeSingleLine(String(item.createdAt || ""), 40),
+        completedAt: sanitizeSingleLine(String(item.completedAt || ""), 40)
+      }))
       .filter((t) => Boolean(t.message));
   } catch {
     return [];
   }
 }
 
-function serializeTicketForStorage(item) {
-  return {
-    id: item.id,
-    subject: item.subject,
-    message: item.message,
-    uid: item.uid,
-    mode: item.mode,
-    status: normalizeTicketStatus(item.status),
-    createdAt: item.createdAt,
-    statusChangedAt: item.statusChangedAt || item.createdAt || "",
-    waitElapsedMs: Math.max(0, Math.trunc(Number(item.waitElapsedMs) || 0)),
-    runElapsedMs: Math.max(0, Math.trunc(Number(item.runElapsedMs) || 0)),
-    completedAt: item.completedAt || ""
-  };
-}
-
-async function handleAdminSetSupportTicketStatus(ticket, desiredStatus) {
+async function handleAdminToggleSupportTicketStatus(ticket) {
   if (!isCurrentUserAdmin() || !ticket) return;
   const targetDocUid = sanitizeTargetUid(ticket.ownerDocUid || ticket.uid);
-  const nextStatus = normalizeTicketStatus(desiredStatus);
-  const nowMs = Date.now();
+  const nextStatus = ticket.status === "done" ? "open" : "done";
 
   if (!targetDocUid || !state.firebaseReady || !state.db || !state.firebaseModules) {
     setStatusBanner("Não foi possível localizar o documento deste chamado no Firestore.", "warning");
     return;
   }
-
-  let updatedLocalTicket = null;
 
   try {
     await patchDocumentFieldsSafe(targetDocUid, (nextFields) => {
@@ -1554,11 +1053,27 @@ async function handleAdminSetSupportTicketStatus(ticket, desiredStatus) {
           item.createdAt === ticket.createdAt &&
           item.message === ticket.message;
         if (sameId || sameFallback) {
-          const transitioned = transitionTicketToStatus(item, nextStatus, nowMs);
-          updatedLocalTicket = transitioned;
-          return serializeTicketForStorage(transitioned);
+          return {
+            id: item.id,
+            subject: item.subject,
+            message: item.message,
+            uid: item.uid,
+            mode: item.mode,
+            status: nextStatus,
+            createdAt: item.createdAt,
+            completedAt: nextStatus === "done" ? new Date().toISOString() : ""
+          };
         }
-        return serializeTicketForStorage(item);
+        return {
+          id: item.id,
+          subject: item.subject,
+          message: item.message,
+          uid: item.uid,
+          mode: item.mode,
+          status: item.status,
+          createdAt: item.createdAt,
+          completedAt: item.completedAt || ""
+        };
       });
 
       if (updatedList.length > 0) {
@@ -1568,33 +1083,35 @@ async function handleAdminSetSupportTicketStatus(ticket, desiredStatus) {
       }
     });
 
-    if (targetDocUid === state.user?.uid && updatedLocalTicket) {
+    if (targetDocUid === state.user?.uid) {
       state.supportTickets = state.supportTickets.map((item) =>
-        item.id === ticket.id ? { ...item, ...updatedLocalTicket } : item
+        item.id === ticket.id
+          ? {
+              ...item,
+              status: nextStatus,
+              completedAt: nextStatus === "done" ? new Date().toISOString() : ""
+            }
+          : item
       );
       persistSupportTicketsLocal();
-      renderUserSupportTickets();
-      applyTicketStatusAutoMessage(updatedLocalTicket);
     }
 
     appendAdminLog(
-      `Chamado alterado para ${formatTicketStatusLabel(nextStatus)} (UID ${targetDocUid})`
+      nextStatus === "done"
+        ? `Chamado marcado como concluído (UID ${targetDocUid})`
+        : `Chamado reaberto (UID ${targetDocUid})`
     );
     setStatusBanner(
-      `Chamado atualizado para ${formatTicketStatusLabel(nextStatus)} em tempo real.`,
+      nextStatus === "done"
+        ? "Chamado marcado como concluído."
+        : "Chamado reaberto para em aberto.",
       "success"
     );
     await refreshAdminSupportInbox();
   } catch (err) {
-    const msg = recordTechnicalError("Atualizar Status Chamado", err);
+    const msg = recordTechnicalError("Atualizar Chamado Suporte", err);
     setStatusBanner(msg, "error");
   }
-}
-
-async function handleAdminToggleSupportTicketStatus(ticket) {
-  if (!isCurrentUserAdmin() || !ticket) return;
-  const nextStatus = ticket.status === "done" ? "open" : "done";
-  await handleAdminSetSupportTicketStatus(ticket, nextStatus);
 }
 
 async function handleAdminDeleteSupportTicket(ticket) {
@@ -1614,7 +1131,16 @@ async function handleAdminDeleteSupportTicket(ticket) {
           if (ticket.id) return item.id !== ticket.id;
           return !(item.createdAt === ticket.createdAt && item.message === ticket.message);
         })
-        .map(serializeTicketForStorage);
+        .map((item) => ({
+          id: item.id,
+          subject: item.subject,
+          message: item.message,
+          uid: item.uid,
+          mode: item.mode,
+          status: item.status,
+          createdAt: item.createdAt,
+          completedAt: item.completedAt || ""
+        }));
 
       if (filteredList.length > 0) {
         nextFields[SUPPORT_FIELD_KEY] = JSON.stringify(filteredList.slice(0, 10));
@@ -1626,8 +1152,6 @@ async function handleAdminDeleteSupportTicket(ticket) {
     if (targetDocUid === state.user?.uid) {
       state.supportTickets = state.supportTickets.filter((item) => item.id !== ticket.id);
       persistSupportTicketsLocal();
-      renderUserSupportTickets();
-      renderTopTicketTimerAndAutoNotice();
     }
 
     appendAdminLog(`Chamado de suporte excluído (UID ${targetDocUid})`);
@@ -1650,7 +1174,6 @@ function ensureAdminSupportInboxElement() {
   section.id = "admin-support-inbox-section";
   section.className = "secao";
   section.hidden = true;
-  section.style.display = "none";
   section.setAttribute("aria-label", "Chamados de suporte recebidos");
 
   const card = document.createElement("div");
@@ -1695,15 +1218,6 @@ function ensureAdminSupportInboxElement() {
 }
 
 function renderAdminSupportInbox(tickets) {
-  if (!isCurrentUserAdmin()) {
-    const sec = document.getElementById("admin-support-inbox-section");
-    if (sec) {
-      sec.hidden = true;
-      sec.style.display = "none";
-    }
-    return;
-  }
-
   ensureAdminSupportInboxElement();
   const section = document.getElementById("admin-support-inbox-section");
   const summary = document.getElementById("admin-support-resumo");
@@ -1712,7 +1226,6 @@ function renderAdminSupportInbox(tickets) {
 
   const show = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
   section.hidden = !show;
-  section.style.display = show ? "block" : "none";
   if (!show) return;
 
   listBox.innerHTML = "";
@@ -1726,14 +1239,12 @@ function renderAdminSupportInbox(tickets) {
     return;
   }
 
-  const nowMs = Date.now();
   const openCount = tickets.filter((t) => t.status !== "done").length;
   const doneCount = tickets.length - openCount;
-  summary.textContent = `${tickets.length} chamado(s) · ${openCount} ativo(s) · ${doneCount} concluído(s).`;
+  summary.textContent = `${tickets.length} chamado(s) · ${openCount} em aberto · ${doneCount} concluído(s).`;
 
   tickets.forEach((t) => {
-    const { waitMs, runMs, status } = computeTicketLiveDurationsMs(t, nowMs);
-    const isDone = status === "done";
+    const isDone = t.status === "done";
     const row = document.createElement("div");
     row.className = "guilda-loja-item";
     row.style.cssText = isDone
@@ -1753,8 +1264,10 @@ function renderAdminSupportInbox(tickets) {
       : "";
 
     const statusBadge = document.createElement("span");
-    statusBadge.className = getTicketStatusBadgeClass(status);
-    statusBadge.textContent = formatTicketStatusLabel(status);
+    statusBadge.textContent = isDone ? "CONCLUÍDO" : "EM ABERTO";
+    statusBadge.style.cssText = isDone
+      ? "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #143d32; color: #8ef5cf; border: 1px solid #2e8b70;"
+      : "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #3d2f12; color: #ffe082; border: 1px solid #b5892a;";
 
     const strongTitle = document.createElement("strong");
     strongTitle.textContent = `[${t.subject}] UID: ${t.uid}${dateLabel ? ` · ${dateLabel}` : ""}`;
@@ -1767,47 +1280,14 @@ function renderAdminSupportInbox(tickets) {
       ? "color: #9fb0be; text-decoration: line-through; word-break: break-word;"
       : "color: #d8e2eb; word-break: break-word;";
 
-    const timers = document.createElement("div");
-    timers.className = "chamado-timers-linha";
-
-    const waitSpan = document.createElement("span");
-    waitSpan.className = "chamado-timer-espera";
-    waitSpan.textContent = `⏳ Em espera: ${formatDurationClock(waitMs)}`;
-
-    const runSpan = document.createElement("span");
-    runSpan.className = "chamado-timer-execucao";
-    runSpan.textContent = `⚙️ Executando: ${formatDurationClock(runMs)}`;
-
-    timers.appendChild(waitSpan);
-    timers.appendChild(runSpan);
-
     info.appendChild(statusBadge);
     info.appendChild(strongTitle);
     info.appendChild(br);
     info.appendChild(msgSpan);
-    info.appendChild(timers);
 
     const actions = document.createElement("div");
     actions.className = "auth-acoes";
     actions.style.cssText = "margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px;";
-
-    const waitBtn = document.createElement("button");
-    waitBtn.type = "button";
-    waitBtn.className = "btn-arkan btn-mini";
-    waitBtn.textContent = "Deixar em espera";
-    waitBtn.disabled = status === "waiting";
-    waitBtn.style.cssText = "background: #6b3e12; color: #ffe0b2; border: 1px solid #d97706; font-weight: 700;";
-    waitBtn.addEventListener("click", () => handleAdminSetSupportTicketStatus(t, "waiting"));
-    actions.appendChild(waitBtn);
-
-    const runBtn = document.createElement("button");
-    runBtn.type = "button";
-    runBtn.className = "btn-arkan btn-mini";
-    runBtn.textContent = "Executando";
-    runBtn.disabled = status === "running";
-    runBtn.style.cssText = "background: #12486b; color: #bae6fd; border: 1px solid #0284c7; font-weight: 700;";
-    runBtn.addEventListener("click", () => handleAdminSetSupportTicketStatus(t, "running"));
-    actions.appendChild(runBtn);
 
     const doneBtn = document.createElement("button");
     doneBtn.type = "button";
@@ -1867,12 +1347,11 @@ async function refreshAdminSupportInbox() {
     const allTickets = Array.from(uniqueById.values());
     allTickets.sort((a, b) => {
       if (a.status !== b.status) {
-        return a.status === "done" ? 1 : -1;
+        return a.status === "open" ? -1 : 1;
       }
       return String(b.createdAt).localeCompare(String(a.createdAt));
     });
-    state.adminInboxTickets = allTickets.slice(0, 40);
-    renderAdminSupportInbox(state.adminInboxTickets);
+    renderAdminSupportInbox(allTickets.slice(0, 40));
   } catch (err) {
     const msg = recordTechnicalError("Buscar Chamados (Admin)", err);
     if (summary) {
@@ -1883,61 +1362,37 @@ async function refreshAdminSupportInbox() {
 
 function updateAdminOnlineSectionVisibility() {
   const section = document.getElementById("admin-online-section");
+  ensureAdminSupportInboxElement();
   const supportSec = document.getElementById("admin-support-inbox-section");
 
   const show = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
-  if (!show) {
-    if (section) {
-      section.hidden = true;
-      section.style.display = "none";
-    }
-    if (supportSec) {
-      supportSec.hidden = true;
-      supportSec.style.display = "none";
-    }
-    return;
-  }
+  if (section) section.hidden = !show;
+  if (supportSec) supportSec.hidden = !show;
 
-  ensureAdminSupportInboxElement();
-  const activeSupportSec = document.getElementById("admin-support-inbox-section");
-  if (section) {
-    section.hidden = false;
-    section.style.display = "block";
+  if (show) {
+    refreshAdminOnlineUsersTable();
+    refreshAdminSupportInbox();
   }
-  if (activeSupportSec) {
-    activeSupportSec.hidden = false;
-    activeSupportSec.style.display = "block";
-  }
-
-  refreshAdminOnlineUsersTable();
-  refreshAdminSupportInbox();
 }
 
 /* --------------------------------------------------------------------------
    Nota de Atualizações do Site (Para todos, incluindo Admin, dispensável)
    -------------------------------------------------------------------------- */
-function readDismissedReleaseVersion() {
-  try {
-    return localStorage.getItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE) || "";
-  } catch {
-    return "";
-  }
-}
-
-function writeDismissedReleaseVersion(version) {
-  try {
-    localStorage.setItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE, version);
-  } catch {
-    // Ignora caso localStorage esteja bloqueado
-  }
-}
-
 function isCurrentReleaseNoteDismissed() {
-  return readDismissedReleaseVersion() === SITE_RELEASE_NOTE.version;
+  try {
+    const savedVer = sessionStorage.getItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE) || "";
+    return savedVer === SITE_RELEASE_NOTE.version;
+  } catch {
+    return false;
+  }
 }
 
 function dismissCurrentReleaseNote() {
-  writeDismissedReleaseVersion(SITE_RELEASE_NOTE.version);
+  try {
+    sessionStorage.setItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE, SITE_RELEASE_NOTE.version);
+  } catch {
+    // Ignora falha de armazenamento
+  }
   renderSiteReleaseNotesBanner();
 }
 
@@ -1945,25 +1400,15 @@ function ensureSiteReleaseNotesBannerElement() {
   if (document.getElementById("site-release-notes-banner")) return;
   const appFicha = document.getElementById("app-ficha");
   const mainEl = document.querySelector("main.container");
-  const anchorParent = (mainEl && mainEl.parentNode) || appFicha;
+  const anchorParent = mainEl && mainEl.parentNode ? mainEl.parentNode : appFicha;
   if (!anchorParent) return;
 
   const banner = document.createElement("aside");
   banner.id = "site-release-notes-banner";
   banner.className = "site-release-notes-banner";
   banner.hidden = true;
-  banner.style.display = "none";
   banner.setAttribute("role", "region");
   banner.setAttribute("aria-label", "Nota de atualizações do site");
-  banner.style.cssText = [
-    "margin: 10px auto 12px",
-    "padding: 12px 14px",
-    "max-width: 1120px",
-    "border-radius: 10px",
-    "border: 1px solid rgba(125, 211, 252, 0.45)",
-    "background: rgba(17, 29, 44, 0.96)",
-    "color: #eef6ff"
-  ].join(";");
 
   if (mainEl && mainEl.parentNode === anchorParent) {
     anchorParent.insertBefore(banner, mainEl);
@@ -1980,7 +1425,6 @@ function renderSiteReleaseNotesBanner() {
   const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
   if (!hasSession || isCurrentReleaseNoteDismissed()) {
     banner.hidden = true;
-    banner.style.display = "none";
     return;
   }
 
@@ -1988,34 +1432,28 @@ function renderSiteReleaseNotesBanner() {
 
   const topRow = document.createElement("div");
   topRow.className = "site-release-notes-top";
-  topRow.style.cssText = "display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px;";
 
   const titleEl = document.createElement("strong");
   titleEl.className = "site-release-notes-titulo";
   titleEl.textContent = SITE_RELEASE_NOTE.title;
-  titleEl.style.cssText = "color: #7dd3fc; font-size: 13.5px;";
 
   const metaEl = document.createElement("span");
   metaEl.className = "site-release-notes-meta";
   metaEl.textContent = SITE_RELEASE_NOTE.subtitle;
-  metaEl.style.cssText = "color: #cbd5e1; font-size: 12px;";
 
   topRow.appendChild(titleEl);
   topRow.appendChild(metaEl);
 
   const ul = document.createElement("ul");
   ul.className = "site-release-notes-lista";
-  ul.style.cssText = "margin: 0 0 8px; padding-left: 18px; font-size: 13px; line-height: 1.45;";
   SITE_RELEASE_NOTE.items.forEach((txt) => {
     const li = document.createElement("li");
     li.textContent = txt;
-    li.style.marginBottom = "3px";
     ul.appendChild(li);
   });
 
   const actionsRow = document.createElement("div");
   actionsRow.className = "site-release-notes-acoes";
-  actionsRow.style.cssText = "display: flex; justify-content: flex-end;";
 
   const dismissBtn = document.createElement("button");
   dismissBtn.type = "button";
@@ -2029,7 +1467,6 @@ function renderSiteReleaseNotesBanner() {
   banner.appendChild(ul);
   banner.appendChild(actionsRow);
   banner.hidden = false;
-  banner.style.display = "block";
 }
 
 /* --------------------------------------------------------------------------
@@ -2794,7 +2231,7 @@ function stopNoticeRealtimeListener() {
 
 function startNoticeRealtimeListener(targetUid) {
   const cleanUid = sanitizeTargetUid(targetUid);
-  if (!cleanUid || !state.user || state.offlineMode || state.isSwitchingSession || !state.firebaseReady || !state.db || !state.firebaseModules) {
+  if (!cleanUid || !state.user || state.offlineMode || !state.firebaseReady || !state.db || !state.firebaseModules) {
     stopNoticeRealtimeListener();
     return;
   }
@@ -2809,37 +2246,14 @@ function startNoticeRealtimeListener(targetUid) {
   if (typeof onSnapshot !== "function") return;
 
   const docRef = doc(state.db, FIRESTORE_COLLECTION, cleanUid);
-  const boundGen = state.sessionGen;
-  const boundAuthUid = state.user.uid;
   state.listenedNoticeUid = cleanUid;
 
   state.noticeUnsubscribe = onSnapshot(
     docRef,
     (snap) => {
-      if (boundGen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) {
-        return;
-      }
-      const fields = snap.exists() ? snap.data()?.fields : null;
-      const nextNotice = parseActiveNoticeFromFields(fields);
+      if (!state.user || state.offlineMode) return;
+      const nextNotice = snap.exists() ? parseActiveNoticeFromFields(snap.data()?.fields) : null;
       const changed = !isSameNoticeState(state.activeNotice, nextNotice);
-
-      if (fields && cleanUid === state.user.uid) {
-        const syncedTickets = parseSupportTicketsFromFields(fields, cleanUid);
-        const prevById = new Map((state.supportTickets || []).map((item) => [item.id, item]));
-        syncedTickets.forEach((nextT) => {
-          const prevT = prevById.get(nextT.id);
-          if (prevT && prevT.status !== nextT.status) {
-            applyTicketStatusAutoMessage(nextT);
-          }
-        });
-        state.supportTickets = syncedTickets;
-        persistSupportTicketsLocal();
-        renderUserSupportTickets();
-        renderTopTicketTimerAndAutoNotice();
-        if (isCurrentUserAdmin()) {
-          refreshAdminSupportInbox();
-        }
-      }
 
       if (changed) {
         const hadNoNoticeBefore = !state.activeNotice;
@@ -2861,7 +2275,6 @@ function startNoticeRealtimeListener(targetUid) {
       }
     },
     (err) => {
-      if (boundGen !== state.sessionGen || !state.user) return;
       recordTechnicalError("Listener Tempo Real (onSnapshot)", err, `UID alvo: ${cleanUid}`);
     }
   );
@@ -3694,10 +3107,7 @@ function updateAdminBarUI() {
     state.adminAllCommandsActive = false;
     applySheetReadOnlyState();
     updateAdminOnlineSectionVisibility();
-    if (bar) {
-      bar.hidden = true;
-      bar.style.display = "none";
-    }
+    if (bar) bar.hidden = true;
     return;
   }
 
@@ -3705,10 +3115,7 @@ function updateAdminBarUI() {
   const activeBar = document.getElementById("admin-uid-bar");
   const activeBadge = document.getElementById("admin-target-status");
 
-  if (activeBar) {
-    activeBar.hidden = false;
-    activeBar.style.display = "flex";
-  }
+  if (activeBar) activeBar.hidden = false;
   if (activeBadge) {
     const modeLabel = state.adminReadOnly ? " · SOMENTE LEITURA" : " · Edição ativa";
     if (state.adminTargetUid && state.adminTargetUid !== state.user.uid) {
@@ -3735,7 +3142,6 @@ function ensureAdminBarElement() {
   const bar = document.createElement("section");
   bar.id = "admin-uid-bar";
   bar.hidden = true;
-  bar.style.display = "none";
   bar.setAttribute("aria-label", "Prompt de Comando do Administrador");
   bar.style.cssText = [
     "margin: 10px auto 12px",
@@ -4126,7 +3532,6 @@ async function handleAdminLoadTargetUid(rawUidOverride) {
     return;
   }
 
-  const gen = state.sessionGen;
   state.adminDraftUid = uid;
   state.adminTargetUid = uid;
   saveAdminTargetUidToStorage(uid);
@@ -4136,7 +3541,7 @@ async function handleAdminLoadTargetUid(rawUidOverride) {
   startNoticeRealtimeListener(uid);
   appendAdminLog(`Ficha carregada do UID ${uid}`);
   setStatusBanner(`Carregando ficha do UID ${uid}...`, "info");
-  await loadFromFirestore(uid, uid !== state.user.uid, gen);
+  await loadFromFirestore(uid, uid !== state.user.uid);
   renderAdminCommandFunctionsBelow();
 }
 
@@ -4144,7 +3549,6 @@ async function handleAdminReturnToOwnSheet(event) {
   if (event && event.isTrusted === false) return;
   if (!state.user || !state.user.uid) return;
 
-  const gen = state.sessionGen;
   state.adminTargetUid = "";
   state.adminDraftUid = "";
   saveAdminTargetUidToStorage("");
@@ -4153,7 +3557,7 @@ async function handleAdminReturnToOwnSheet(event) {
   startNoticeRealtimeListener(state.user.uid);
   appendAdminLog("Retornou para a própria ficha do Admin");
   setStatusBanner("Voltando para a sua própria ficha...", "info");
-  await loadFromFirestore(state.user.uid, false, gen);
+  await loadFromFirestore(state.user.uid, false);
   renderAdminCommandFunctionsBelow();
 }
 
@@ -4403,21 +3807,25 @@ function getSkillAttributeBonus(attrText) {
     : "";
   if (!inputId) return 0;
 
-  const attrInput = document.getElementById(inputId);
-  if (!attrInput) return 0;
+  const attrEl = document.getElementById(inputId);
+  if (!attrEl) return 0;
 
-  const parsed = Number(attrInput.value);
-  return Number.isFinite(parsed) ? Math.trunc(parsed) : 0;
+  const val = Number(String(attrEl.value ?? "0").replace(",", "."));
+  return Number.isFinite(val) ? Math.trunc(val) : 0;
 }
 
-function getSkillGradeBonus(gradeText) {
-  const normalized = sanitizeSingleLine(gradeText || "", 24)
+function getSkillGradeBonus(selectEl) {
+  if (!selectEl) return 0;
+  const raw = sanitizeSingleLine(
+    selectEl.value || (selectEl.options && selectEl.options[selectEl.selectedIndex]?.textContent) || "",
+    24
+  )
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
 
-  return Object.prototype.hasOwnProperty.call(SKILL_GRADE_BONUS, normalized)
-    ? SKILL_GRADE_BONUS[normalized]
+  return Object.prototype.hasOwnProperty.call(SKILL_GRADE_BONUS, raw)
+    ? SKILL_GRADE_BONUS[raw]
     : 0;
 }
 
@@ -4425,72 +3833,50 @@ function recalculateSkillsTable() {
   recalculateAutoStatusValues();
   const isOverloaded = evaluateOverloadState();
 
-  const rows = document.querySelectorAll("#tabela-pericias tbody tr");
+  const table = document.getElementById("tabela-pericias");
+  if (!table) return;
+
+  const rows = table.querySelectorAll("tbody tr");
   rows.forEach((row) => {
-    const gradeSelect = row.querySelector("select");
-    const skillNameCell = row.querySelector(".pericia-nome");
+    const nameCell = row.querySelector(".pericia-nome");
     const attrCell = row.querySelector(".attr-tag");
-    const numberInputs = row.querySelectorAll('input[type="number"]');
-    if (!gradeSelect || !attrCell || numberInputs.length < 3) return;
+    const gradeSelect = row.querySelector("select");
+    const numberInputs = Array.from(row.querySelectorAll('input[type="number"]'));
+    if (!numberInputs.length) return;
 
-    const benefitsInput = numberInputs[0];
-    const othersInput = numberInputs[1];
-    const totalInput = numberInputs[2];
+    const totalInput = row.querySelector("input.total-cell") || numberInputs[numberInputs.length - 1];
+    const bonusInputs = numberInputs.filter((inp) => inp !== totalInput);
 
-    const gradeBonus = getSkillGradeBonus(gradeSelect.value);
-    const attrBonus = getSkillAttributeBonus(attrCell.textContent);
-    const benefitsBonus = Number.isFinite(Number(benefitsInput.value)) ? Math.trunc(Number(benefitsInput.value)) : 0;
-    const othersBonus = Number.isFinite(Number(othersInput.value)) ? Math.trunc(Number(othersInput.value)) : 0;
+    let extrasSum = getSkillGradeBonus(gradeSelect);
+    for (let i = 0; i < bonusInputs.length; i += 1) {
+      const n = Number(String(bonusInputs[i].value ?? "0").replace(",", "."));
+      if (Number.isFinite(n)) {
+        extrasSum += Math.trunc(n);
+      }
+    }
 
-    const skillLabel = skillNameCell ? String(skillNameCell.textContent || "") : "";
-    const hasLoadPenaltyFlag = skillLabel.includes("*");
-    const overloadPenalty = isOverloaded && hasLoadPenaltyFlag ? OVERLOAD_SKILL_PENALTY : 0;
+    const hasCargoPenaltyTag = Boolean(nameCell && (nameCell.textContent || "").includes("*"));
+    const overloadPenalty = isOverloaded && hasCargoPenaltyTag ? OVERLOAD_SKILL_PENALTY : 0;
 
-    totalInput.value = String(gradeBonus + attrBonus + benefitsBonus + othersBonus + overloadPenalty);
+    const attrBonus = getSkillAttributeBonus(attrCell ? attrCell.textContent : "");
+    const total = attrBonus + extrasSum + overloadPenalty;
+
+    if (totalInput) {
+      totalInput.value = String(total);
+    }
   });
 }
 
 /* --------------------------------------------------------------------------
-   Seleção Manual de Guia/Seção (Sem Auto-Interligação) e Tema por Nen
+   Cores Dinâmicas por Categoria Principal de Afinidade de Nen (Fluido)
    -------------------------------------------------------------------------- */
-function getSectionLabelById(sectionId) {
-  const found = TRACKED_SECTIONS.find((sec) => sec.id === sectionId);
-  return found ? found.label : "Dados do Agente";
-}
-
-function setActiveSectionIndicator(sectionId, options = {}) {
-  if (!sectionId) return;
-  const { syncPresence = false } = options;
-
-  state.activeSectionId = sectionId;
-
-  const indicatorEl = document.getElementById("secao-atual-topo");
-  if (indicatorEl) {
-    renderSafeText(indicatorEl, getSectionLabelById(sectionId), 60);
-  }
-
-  const navButtons = document.querySelectorAll(".topo .aba-btn[data-secao-alvo]");
-  navButtons.forEach((btn) => {
-    const isMatch = btn.getAttribute("data-secao-alvo") === sectionId;
-    btn.classList.toggle("aba-btn-ativa", isMatch);
-    if (isMatch) {
-      btn.setAttribute("aria-current", "page");
-    } else {
-      btn.removeAttribute("aria-current");
-    }
-  });
-
-  if (syncPresence && state.user && !state.offlineMode) {
-    sendPresenceHeartbeat();
-  }
-}
-
-function normalizeNenCategory(rawValue) {
-  if (typeof rawValue !== "string") return "";
-  const normalized = rawValue
-    .trim()
+function normalizeNenCategoryKey(value) {
+  if (typeof value !== "string") return "";
+  const normalized = value
     .normalize("NFD")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
     .replace(/[\u0300-\u036f]/g, "")
+    .trim()
     .toLowerCase();
 
   return Object.prototype.hasOwnProperty.call(NEN_CATEGORIES_MAP, normalized)
@@ -4498,19 +3884,22 @@ function normalizeNenCategory(rawValue) {
     : "";
 }
 
-function highlightNenReferenceTables(categoryKey) {
-  const rows = document.querySelectorAll(".tabela-nen tbody tr");
+function highlightNenCategoryRow(categoryKey) {
+  const nenSection = document.querySelector(".coluna-nen");
+  if (!nenSection) return;
+
+  const rows = nenSection.querySelectorAll(".tabela-nen tbody tr");
   rows.forEach((row) => {
-    const firstCell = row.querySelector("td");
-    const rowCat = firstCell ? normalizeNenCategory(firstCell.textContent || "") : "";
-    const isMatch = Boolean(categoryKey) && rowCat === categoryKey;
+    const firstCellText = row.cells && row.cells[0] ? row.cells[0].textContent || "" : "";
+    const rowKey = normalizeNenCategoryKey(firstCellText);
+    const isMatch = Boolean(categoryKey) && rowKey === categoryKey;
     row.classList.toggle("nen-linha-ativa", isMatch);
   });
 }
 
-function applyNenTheme(rawCategoryValue) {
-  const categoryKey = normalizeNenCategory(rawCategoryValue);
-  state.nenCategory = categoryKey;
+function applyNenCategoryTheme(rawValue) {
+  const key = normalizeNenCategoryKey(rawValue);
+  state.nenCategory = key;
 
   if (state.themeRafId !== null) {
     window.cancelAnimationFrame(state.themeRafId);
@@ -4519,259 +3908,289 @@ function applyNenTheme(rawCategoryValue) {
 
   state.themeRafId = window.requestAnimationFrame(() => {
     state.themeRafId = null;
-    const htmlEl = document.documentElement;
-    if (categoryKey) {
-      htmlEl.setAttribute("data-nen-categoria", categoryKey);
+    if (key) {
+      document.documentElement.setAttribute("data-nen-categoria", key);
     } else {
-      htmlEl.removeAttribute("data-nen-categoria");
+      document.documentElement.removeAttribute("data-nen-categoria");
     }
-    highlightNenReferenceTables(categoryKey);
-    updateNenHexagonDiagram(categoryKey);
+
+    highlightNenCategoryRow(key);
+    updateNenHexagonDiagram(key);
   });
 }
 
-/* --------------------------------------------------------------------------
-   Modo de Entrada (Ecrã Inicial Dedicado vs Ficha) + LGPD
-   -------------------------------------------------------------------------- */
-function setEntradaStatus(message) {
-  const el = document.getElementById("entrada-status");
-  if (!el) return;
-  const clean = sanitizeText(message, 420);
-  el.textContent = clean;
-  el.hidden = !clean;
-}
-
-function showEntradaScreen(statusMessage = "") {
-  const entradaEl = document.getElementById("entrada-screen");
-  const appEl = document.getElementById("app-ficha");
-  if (entradaEl) entradaEl.hidden = false;
-  if (appEl) appEl.hidden = true;
-  setEntradaStatus(statusMessage);
-}
-
-function showFichaApp() {
-  const entradaEl = document.getElementById("entrada-screen");
-  const appEl = document.getElementById("app-ficha");
-  if (entradaEl) entradaEl.hidden = true;
-  if (appEl) appEl.hidden = false;
-  setEntradaStatus("");
-  renderSiteReleaseNotesBanner();
-  renderPlayerNoticeBanner();
-  renderUserSupportTickets();
-  renderTopTicketTimerAndAutoNotice();
-  startTicketLiveClock();
-}
-
-function loadCookieConsent() {
-  try {
-    state.cookieConsentAccepted = localStorage.getItem(STORAGE_KEYS.COOKIE_CONSENT) === "accepted";
-  } catch {
-    state.cookieConsentAccepted = false;
+function syncNenCategoryFromSelect() {
+  const selectEl = document.getElementById("categoria-principal-nen");
+  if (!selectEl) {
+    applyNenCategoryTheme("");
+    return;
   }
-}
-
-function saveCookieConsent() {
-  state.cookieConsentAccepted = true;
-  try {
-    localStorage.setItem(STORAGE_KEYS.COOKIE_CONSENT, "accepted");
-  } catch {
-    // Falha ignorada se storage estiver bloqueado
-  }
-  updateLgpdBanner();
-  if (state.user && !state.offlineMode) {
-    writeLocalSheetCopy(collectSheetData());
-  }
-}
-
-function updateLgpdBanner() {
-  const banner = document.getElementById("lgpd-banner");
-  if (!banner) return;
-  const shouldShow = Boolean(state.user) && !state.offlineMode && !state.cookieConsentAccepted;
-  banner.hidden = !shouldShow;
+  const selectedText =
+    selectEl.options && selectEl.selectedIndex >= 0
+      ? selectEl.options[selectEl.selectedIndex].textContent || ""
+      : "";
+  applyNenCategoryTheme(selectEl.value || selectedText);
 }
 
 function setStatusBanner(message, type = "info") {
   const banner = document.getElementById("status-banner");
   if (!banner) return;
-  const clean = sanitizeText(message, 460);
-  banner.textContent = clean;
-  banner.dataset.statusType = type;
-  banner.hidden = !clean;
+  const cleanMessage = sanitizeSingleLine(message, 420);
+  const allowedTypes = ["info", "success", "warning", "error"];
+  banner.textContent = cleanMessage;
+  banner.dataset.statusType = allowedTypes.includes(type) ? type : "info";
+  banner.hidden = !cleanMessage;
 }
 
-function setAuthMode(mode) {
-  state.authMode = mode === "register" ? "register" : "login";
-  const submitBtn = document.getElementById("auth-submit-btn");
-  const toggleBtn = document.getElementById("auth-toggle-mode");
-  const passInput = document.getElementById("auth-password");
+function setEntradaStatus(message) {
+  const statusEl = document.getElementById("entrada-status");
+  if (!statusEl) return;
+  const clean = sanitizeSingleLine(message, 360);
+  statusEl.textContent = clean;
+  statusEl.hidden = !clean;
+}
 
-  if (state.authMode === "register") {
-    if (submitBtn) submitBtn.textContent = "Cadastrar e entrar";
-    if (toggleBtn) toggleBtn.textContent = "Já tenho conta (Entrar)";
-    if (passInput) passInput.setAttribute("autocomplete", "new-password");
+function hasCookieConsent() {
+  if (state.cookieConsentAccepted) return true;
+  try {
+    const accepted = sessionStorage.getItem(STORAGE_KEYS.COOKIE_CONSENT) === "accepted";
+    if (accepted) state.cookieConsentAccepted = true;
+    return accepted;
+  } catch {
+    return false;
+  }
+}
+
+function setLgpdBannerVisibility(shouldHide) {
+  const banner = document.getElementById("lgpd-banner");
+  if (!banner) return;
+  banner.hidden = Boolean(shouldHide);
+  if (shouldHide) {
+    banner.style.setProperty("display", "none", "important");
   } else {
-    if (submitBtn) submitBtn.textContent = "Entrar";
-    if (toggleBtn) toggleBtn.textContent = "Criar nova conta";
-    if (passInput) passInput.setAttribute("autocomplete", "current-password");
+    banner.style.removeProperty("display");
   }
 }
 
-function updatePasswordVisibilityUI() {
-  const passInput = document.getElementById("auth-password");
-  const toggleVisBtn = document.getElementById("auth-toggle-password");
-  if (!passInput || !toggleVisBtn) return;
-
-  passInput.type = state.showPassword ? "text" : "password";
-  toggleVisBtn.textContent = state.showPassword ? "Ocultar" : "Mostrar";
-  toggleVisBtn.setAttribute("aria-pressed", state.showPassword ? "true" : "false");
+function aceitarLgpdBanner() {
+  state.cookieConsentAccepted = true;
+  try {
+    sessionStorage.setItem(STORAGE_KEYS.COOKIE_CONSENT, "accepted");
+  } catch {
+    // Mantém o aceite em memória
+  }
+  setLgpdBannerVisibility(true);
+  if (!state.offlineMode) {
+    saveLocalData(collectSheetData());
+  }
 }
 
-function hideConfirmationBoxes() {
-  const delBox = document.getElementById("auth-delete-confirm-box");
-  const clearBox = document.getElementById("sheet-clear-confirm-box");
-  if (delBox) delBox.hidden = true;
-  if (clearBox) clearBox.hidden = true;
-}
+window.__aceitarLgpdArkan = aceitarLgpdBanner;
 
-function updateAuthUI() {
-  const loggedInBox = document.getElementById("auth-logged-in");
-  const offlineBox = document.getElementById("offline-session-box");
-  const emailLabel = document.getElementById("auth-user-email");
+/* --------------------------------------------------------------------------
+   Atualização da Seção Ativa no Topo Conforme Rolagem
+   -------------------------------------------------------------------------- */
+function setActiveSectionIndicator(sectionId) {
+  const match = TRACKED_SECTIONS.find((item) => item.id === sectionId) || TRACKED_SECTIONS[0];
+  state.activeSectionId = match.id;
 
-  hideConfirmationBoxes();
+  const indicatorEl = document.getElementById("secao-atual-topo");
+  if (indicatorEl) {
+    indicatorEl.textContent = match.label;
+  }
 
-  if (state.user) {
-    state.offlineMode = false;
-    if (loggedInBox) loggedInBox.hidden = false;
-    if (offlineBox) offlineBox.hidden = true;
-    if (emailLabel) {
-      renderSafeText(emailLabel, state.user.email || state.user.uid || "Usuário autenticado", 140);
+  const navLinks = document.querySelectorAll(".abas .aba-btn[data-secao-alvo]");
+  navLinks.forEach((link) => {
+    const isCurrent = link.dataset.secaoAlvo === match.id;
+    link.classList.toggle("aba-btn-ativa", isCurrent);
+    if (isCurrent) {
+      link.setAttribute("aria-current", "true");
+    } else {
+      link.removeAttribute("aria-current");
     }
-    syncSlotDropdownUI();
-    updateAdminBarUI();
-    updateLgpdBanner();
-    renderSiteReleaseNotesBanner();
-    renderPlayerNoticeBanner();
-    renderUserSupportTickets();
-    renderTopTicketTimerAndAutoNotice();
-    startTicketLiveClock();
-    showFichaApp();
-    return;
+  });
+}
+
+function resolveCurrentSectionByViewport() {
+  const topoEl = document.querySelector(".topo");
+  const topOffset = topoEl ? topoEl.getBoundingClientRect().height : 90;
+  const viewportBottom = window.innerHeight;
+  const anchorLine = topOffset + Math.min(140, (viewportBottom - topOffset) * 0.25);
+
+  let bestId = TRACKED_SECTIONS[0].id;
+  let bestScore = -1;
+
+  for (let i = 0; i < TRACKED_SECTIONS.length; i += 1) {
+    const secInfo = TRACKED_SECTIONS[i];
+    const secEl = document.getElementById(secInfo.id);
+    if (!secEl) continue;
+
+    const rect = secEl.getBoundingClientRect();
+    const visibleTop = Math.max(rect.top, topOffset);
+    const visibleBottom = Math.min(rect.bottom, viewportBottom);
+    const visibleHeight = Math.max(0, visibleBottom - visibleTop);
+
+    const crossesAnchor = rect.top <= anchorLine && rect.bottom > topOffset + 12;
+    const score = visibleHeight + (crossesAnchor ? viewportBottom : 0);
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = secInfo.id;
+    }
   }
 
-  stopNoticeRealtimeListener();
-  stopPresenceHeartbeat();
-  state.adminTargetUid = "";
-  state.adminDraftUid = "";
-  state.adminReadOnly = false;
-  state.adminActiveCommand = "";
-  state.adminAllCommandsActive = false;
-  state.activeNotice = null;
-  if (state.noticeExpiryTimer) {
-    clearTimeout(state.noticeExpiryTimer);
-    state.noticeExpiryTimer = null;
-  }
-  saveAdminTargetUidToStorage("");
-  updateAdminBarUI();
-  updateLgpdBanner();
+  return bestId;
+}
 
-  if (state.offlineMode) {
-    if (loggedInBox) loggedInBox.hidden = true;
-    if (offlineBox) offlineBox.hidden = false;
-    renderSiteReleaseNotesBanner();
-    renderPlayerNoticeBanner();
-    renderUserSupportTickets();
-    renderTopTicketTimerAndAutoNotice();
-    startTicketLiveClock();
-    showFichaApp();
-    return;
-  }
+function syncActiveSectionOnScroll() {
+  const appFicha = document.getElementById("app-ficha");
+  if (!appFicha || appFicha.hidden) return;
 
-  if (loggedInBox) loggedInBox.hidden = true;
-  if (offlineBox) offlineBox.hidden = true;
-  renderTopTicketTimerAndAutoNotice();
-  showEntradaScreen("");
+  const currentId = resolveCurrentSectionByViewport();
+  if (currentId && currentId !== state.activeSectionId) {
+    setActiveSectionIndicator(currentId);
+  }
+}
+
+function scheduleScrollSectionSync() {
+  if (state.scrollRafId !== null) return;
+  state.scrollRafId = window.requestAnimationFrame(() => {
+    state.scrollRafId = null;
+    syncActiveSectionOnScroll();
+  });
 }
 
 /* --------------------------------------------------------------------------
-   Coleta, Higienização e Aplicação dos Dados da Ficha
+   Controle do Ecrã de Entrada (Login Firebase vs. Offline/Local Temporário)
+   -------------------------------------------------------------------------- */
+function updateScreenAccess() {
+  const entradaScreen = document.getElementById("entrada-screen");
+  const appFicha = document.getElementById("app-ficha");
+  const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
+
+  if (entradaScreen) {
+    entradaScreen.hidden = hasSession;
+  }
+  if (appFicha) {
+    appFicha.hidden = !hasSession;
+  }
+
+  renderSiteReleaseNotesBanner();
+  updateAdminBarUI();
+  renderPlayerNoticeBanner();
+
+  if (hasSession) {
+    syncNenCategoryFromSelect();
+    recalculateSkillsTable();
+    window.requestAnimationFrame(() => {
+      syncActiveSectionOnScroll();
+    });
+  }
+}
+
+function enterOfflineTemporaryMode() {
+  stopPresenceHeartbeat();
+  stopNoticeRealtimeListener();
+  state.offlineMode = true;
+  state.activeNotice = null;
+  state.lastSavedSnapshot = "";
+  clearAuthSensitiveInputs();
+  setEntradaStatus("");
+  updateAuthUI();
+  updateScreenAccess();
+  setStatusBanner(
+    "Modo offline/local ativo: as informações não ficam salvas se você carregar a página novamente.",
+    "warning"
+  );
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+/* --------------------------------------------------------------------------
+   Coleta, Limpeza e Aplicação Segura de Dados na Ficha
    -------------------------------------------------------------------------- */
 function buildFieldKey(ctrl, index) {
-  if (ctrl && ctrl.id) {
-    return `id:${sanitizeSingleLine(ctrl.id, 64)}`;
+  if (ctrl.id && /^[a-zA-Z0-9_-]{1,64}$/.test(ctrl.id) && !isForbiddenKey(ctrl.id)) {
+    return `id:${ctrl.id}`;
   }
   return `idx:${index}`;
 }
 
-function collectSheetData() {
-  recalculateSkillsTable();
-  syncAbilitiesToHiddenInput();
-
-  const fields = createSafeRecord();
-  const mainEl = document.querySelector("main.container");
-  if (!mainEl) {
-    return { fields, atualizadoEm: new Date().toISOString() };
+function computeFieldsSnapshot(fieldsObj) {
+  if (!fieldsObj || typeof fieldsObj !== "object") return "";
+  const sortedKeys = Object.keys(fieldsObj).sort();
+  const ordered = createSafeRecord();
+  for (let i = 0; i < sortedKeys.length; i += 1) {
+    const k = sortedKeys[i];
+    if (!isValidFieldKey(k)) continue;
+    ordered[k] = fieldsObj[k];
   }
+  return JSON.stringify(ordered);
+}
 
-  const controls = mainEl.querySelectorAll("input, select, textarea");
-  controls.forEach((ctrl, index) => {
-    if (!ctrl || ctrl.closest("#login-firebase")) return;
-    if (
-      ctrl.id === "hab-nome-input" ||
-      ctrl.id === "hab-tipo-input" ||
-      ctrl.id === "hab-custo-input" ||
-      ctrl.id === "hab-desc-input" ||
-      ctrl.id === "guilda-gasto-valor" ||
-      ctrl.id === "guilda-gasto-motivo" ||
-      ctrl.id === "suporte-mensagem"
-    ) {
-      return;
-    }
-
-    const key = buildFieldKey(ctrl, index);
-    if (!isValidFieldKey(key)) return;
-
-    if (ctrl.type === "checkbox") {
-      fields[key] = Boolean(ctrl.checked);
-    } else {
-      const normalized = normalizeControlValue(ctrl, ctrl.value);
-      if (ctrl.value !== normalized && document.activeElement !== ctrl) {
-        ctrl.value = normalized;
-      }
-      fields[key] = normalized;
-    }
-  });
+function collectSheetData() {
+  const fields = readRawFormControlsMap();
 
   if (state.user && !state.offlineMode) {
     const activeId = state.accountSlots.activeSlotId || "slot-1";
-    const existingName = state.accountSlots.slots[activeId]?.name || "Agente Principal";
-    const agentName = sanitizeSingleLine(fields["id:nome"] || "", 45) || existingName;
+    const slotFields = createSafeRecord();
+    Object.entries(fields).forEach(([k, v]) => {
+      if (
+        k !== ADMIN_NOTICE_FIELD_KEY &&
+        k !== MULTI_SLOTS_FIELD_KEY &&
+        k !== PRESENCE_FIELD_KEY &&
+        k !== SUPPORT_FIELD_KEY
+      ) {
+        slotFields[k] = v;
+      }
+    });
 
-    state.accountSlots.slots[activeId] = {
+    const existingName = state.accountSlots.slots[activeId]?.name || "Agente Principal";
+    const agentName = sanitizeSingleLine(slotFields["id:nome"] || "", 45) || existingName;
+
+    const nextSlots = createSafeRecord();
+    Object.entries(state.accountSlots.slots || {}).forEach(([k, v]) => {
+      nextSlots[k] = v;
+    });
+    nextSlots[activeId] = {
       name: agentName,
-      fields
+      fields: slotFields
     };
-    fields[MULTI_SLOTS_FIELD_KEY] = JSON.stringify(state.accountSlots);
+    state.accountSlots.slots = nextSlots;
+    syncSlotDropdownUI();
+
+    const serializedRegistry = JSON.stringify({
+      activeSlotId: activeId,
+      slots: nextSlots
+    });
+    if (serializedRegistry.length <= 280000) {
+      fields[MULTI_SLOTS_FIELD_KEY] = serializedRegistry;
+    }
 
     const presenceStr = buildPresencePayload();
     if (presenceStr) {
       fields[PRESENCE_FIELD_KEY] = presenceStr;
     }
 
-    if (state.supportTickets.length > 0) {
-      fields[SUPPORT_FIELD_KEY] = JSON.stringify(state.supportTickets.slice(0, 10));
+    if (Array.isArray(state.supportTickets) && state.supportTickets.length > 0) {
+      const serializedSupport = JSON.stringify(state.supportTickets.slice(0, 10));
+      if (serializedSupport.length <= 25000) {
+        fields[SUPPORT_FIELD_KEY] = serializedSupport;
+      }
     }
+  }
 
-    if (state.activeNotice && Date.now() < (state.activeNotice.expiresAt || 0)) {
-      const remainingMin = Math.max(1, Math.ceil((state.activeNotice.expiresAt - Date.now()) / 60000));
-      fields[ADMIN_NOTICE_FIELD_KEY] = JSON.stringify({
-        msg: state.activeNotice.msg,
-        minutes: remainingMin,
-        hours: Number((remainingMin / 60).toFixed(2)),
-        priority: state.activeNotice.priority || "normal",
-        sentAt: Date.now(),
-        expiresAt: state.activeNotice.expiresAt
-      });
+  if (state.activeNotice && Date.now() < (state.activeNotice.expiresAt || 0)) {
+    const remainingMinutes = Math.max(
+      1,
+      Math.min(MAX_NOTICE_MINUTES, Math.ceil((state.activeNotice.expiresAt - Date.now()) / 60000))
+    );
+    const reEncoded = buildEncodedNoticePayload(
+      state.activeNotice.msg,
+      remainingMinutes,
+      state.activeNotice.priority
+    );
+    if (reEncoded) {
+      fields[ADMIN_NOTICE_FIELD_KEY] = reEncoded;
     }
   }
 
@@ -4786,16 +4205,62 @@ function buildSanitizedCloudPayload() {
   const cleanFields = createSafeRecord();
 
   if (raw && raw.fields && typeof raw.fields === "object") {
-    Object.entries(raw.fields).forEach(([key, val]) => {
-      if (!isValidFieldKey(key)) return;
+    const entries = Object.entries(raw.fields).slice(0, 1500);
+    for (let i = 0; i < entries.length; i += 1) {
+      const [key, val] = entries[i];
+      if (!isValidFieldKey(key)) continue;
+
+      if (key === MULTI_SLOTS_FIELD_KEY && typeof val === "string") {
+        if (val.length <= 280000) {
+          cleanFields[key] = val;
+        }
+        continue;
+      }
+
+      if (key === PRESENCE_FIELD_KEY && typeof val === "string") {
+        if (val.length <= 1000) {
+          cleanFields[key] = val;
+        }
+        continue;
+      }
+
+      if (key === SUPPORT_FIELD_KEY && typeof val === "string") {
+        if (val.length <= 25000) {
+          cleanFields[key] = val;
+        }
+        continue;
+      }
+
+      if (key === ADMIN_NOTICE_FIELD_KEY && typeof val === "string") {
+        const parsedNotice = parseActiveNoticeFromFields({ [ADMIN_NOTICE_FIELD_KEY]: val });
+        if (parsedNotice) {
+          cleanFields[key] = JSON.stringify({
+            msg: parsedNotice.msg,
+            minutes: parsedNotice.minutes,
+            hours: Number((parsedNotice.minutes / 60).toFixed(2)),
+            priority: parsedNotice.priority,
+            sentAt: Date.now(),
+            expiresAt: parsedNotice.expiresAt
+          });
+        }
+        continue;
+      }
+
       if (typeof val === "boolean") {
         cleanFields[key] = val;
-      } else if (typeof val === "string") {
-        cleanFields[key] = val.slice(0, 30000);
       } else if (typeof val === "number" && Number.isFinite(val)) {
-        cleanFields[key] = String(Math.trunc(val));
+        cleanFields[key] = String(Math.trunc(val)).slice(0, 24);
+      } else if (typeof val === "string") {
+        cleanFields[key] =
+          key === "id:habilidades-nen-json"
+            ? sanitizeText(val, 30000)
+            : key.startsWith("id:anotacoes") ||
+              key.startsWith("id:hist-") ||
+              key.startsWith("id:proficiencias")
+              ? sanitizeText(val, 10000)
+              : sanitizeSingleLine(val, 400);
       }
-    });
+    }
   }
 
   return {
@@ -4804,63 +4269,120 @@ function buildSanitizedCloudPayload() {
   };
 }
 
-function applySheetData(data, preserveExistingNotice = false) {
-  if (!data || typeof data !== "object") return;
-  const fields = data.fields && typeof data.fields === "object" ? data.fields : null;
-  if (!fields) return;
+function hydrateAccountSlotsFromFields(fieldsObj) {
+  const defaultSlotFields = createSafeRecord();
+  Object.entries(fieldsObj || {}).forEach(([k, v]) => {
+    if (
+      isValidFieldKey(k) &&
+      k !== ADMIN_NOTICE_FIELD_KEY &&
+      k !== MULTI_SLOTS_FIELD_KEY &&
+      k !== PRESENCE_FIELD_KEY &&
+      k !== SUPPORT_FIELD_KEY
+    ) {
+      defaultSlotFields[k] = v;
+    }
+  });
+  const defaultName = sanitizeSingleLine(defaultSlotFields["id:nome"] || "", 45) || "Agente Principal";
 
-  if (Object.prototype.hasOwnProperty.call(fields, MULTI_SLOTS_FIELD_KEY)) {
-    try {
-      const parsedSlots = JSON.parse(String(fields[MULTI_SLOTS_FIELD_KEY] || "{}"));
-      if (parsedSlots && typeof parsedSlots === "object" && parsedSlots.slots && typeof parsedSlots.slots === "object") {
-        const safeSlots = createSafeRecord();
-        Object.entries(parsedSlots.slots).slice(0, MAX_ACCOUNT_SLOTS).forEach(([sId, sVal], idx) => {
-          if (isForbiddenKey(sId) || !sVal || typeof sVal !== "object") return;
-          const sFields = createSafeRecord();
-          if (sVal.fields && typeof sVal.fields === "object") {
-            Object.entries(sVal.fields).forEach(([fk, fv]) => {
-              if (isValidFieldKey(fk) && fk !== MULTI_SLOTS_FIELD_KEY && fk !== ADMIN_NOTICE_FIELD_KEY) {
-                if (typeof fv === "boolean" || typeof fv === "string") {
-                  sFields[fk] = fv;
-                }
-              }
-            });
-          }
-          safeSlots[sId] = {
-            name: sanitizeSingleLine(String(sVal.name || `Agente ${idx + 1}`), 45) || `Agente ${idx + 1}`,
-            fields: sFields
-          };
-        });
-
-        const keys = Object.keys(safeSlots);
-        if (keys.length > 0) {
-          const requestedActive = sanitizeSingleLine(String(parsedSlots.activeSlotId || ""), 64);
-          state.accountSlots = {
-            activeSlotId: Object.prototype.hasOwnProperty.call(safeSlots, requestedActive) ? requestedActive : keys[0],
-            slots: safeSlots
-          };
-          syncSlotDropdownUI();
-        }
+  if (!fieldsObj || !Object.prototype.hasOwnProperty.call(fieldsObj, MULTI_SLOTS_FIELD_KEY)) {
+    state.accountSlots = {
+      activeSlotId: "slot-1",
+      slots: {
+        "slot-1": { name: defaultName, fields: defaultSlotFields }
       }
-    } catch {
-      // Mantém slots padrão se JSON inválido
-    }
+    };
+    syncSlotDropdownUI();
+    return null;
   }
 
-  if (Object.prototype.hasOwnProperty.call(fields, SUPPORT_FIELD_KEY)) {
-    const cloudTickets = parseSupportTicketsFromFields(fields, state.user?.uid || "");
-    if (cloudTickets.length > 0) {
-      state.supportTickets = cloudTickets;
-      persistSupportTicketsLocal();
-      renderUserSupportTickets();
-      renderTopTicketTimerAndAutoNotice();
+  try {
+    const parsed = JSON.parse(String(fieldsObj[MULTI_SLOTS_FIELD_KEY] || ""));
+    if (!parsed || typeof parsed !== "object" || !parsed.slots || typeof parsed.slots !== "object") {
+      throw new Error("Invalid slots");
     }
-  }
 
-  if (!preserveExistingNotice) {
-    state.activeNotice = parseActiveNoticeFromFields(fields);
+    const safeSlots = createSafeRecord();
+    Object.entries(parsed.slots).slice(0, MAX_ACCOUNT_SLOTS).forEach(([slotId, slotVal], idx) => {
+      if (isForbiddenKey(slotId) || !/^[a-zA-Z0-9_-]{1,40}$/.test(slotId)) return;
+      if (!slotVal || typeof slotVal !== "object" || !slotVal.fields || typeof slotVal.fields !== "object") return;
+
+      const cleanSlotFields = createSafeRecord();
+      Object.entries(slotVal.fields).slice(0, 1500).forEach(([fk, fv]) => {
+        if (
+          !isValidFieldKey(fk) ||
+          fk === ADMIN_NOTICE_FIELD_KEY ||
+          fk === MULTI_SLOTS_FIELD_KEY ||
+          fk === PRESENCE_FIELD_KEY ||
+          fk === SUPPORT_FIELD_KEY
+        ) {
+          return;
+        }
+        if (typeof fv === "boolean") cleanSlotFields[fk] = fv;
+        else if (typeof fv === "string" || typeof fv === "number") cleanSlotFields[fk] = String(fv).slice(0, 30000);
+      });
+
+      const slotName =
+        sanitizeSingleLine(String(slotVal.name || cleanSlotFields["id:nome"] || `Agente ${idx + 1}`), 45) ||
+        `Agente ${idx + 1}`;
+      safeSlots[slotId] = { name: slotName, fields: cleanSlotFields };
+    });
+
+    const slotKeys = Object.keys(safeSlots);
+    if (!slotKeys.length) {
+      throw new Error("Empty slots");
+    }
+
+    const activeId = slotKeys.includes(parsed.activeSlotId) ? parsed.activeSlotId : slotKeys[0];
+    state.accountSlots = {
+      activeSlotId: activeId,
+      slots: safeSlots
+    };
+    syncSlotDropdownUI();
+    return safeSlots[activeId].fields;
+  } catch {
+    state.accountSlots = {
+      activeSlotId: "slot-1",
+      slots: {
+        "slot-1": { name: defaultName, fields: defaultSlotFields }
+      }
+    };
+    syncSlotDropdownUI();
+    return null;
+  }
+}
+
+function applySheetData(data, skipSlotHydration = false) {
+  if (!data || typeof data !== "object" || !data.fields || typeof data.fields !== "object") {
+    state.activeNotice = null;
+    state.nenAbilities = [];
+    state.lastAbilityFeedback = createSafeRecord();
+    syncAbilitiesToHiddenInput();
+    renderNenAbilitiesList();
     scheduleNoticeExpiryCheck();
+    renderPlayerNoticeBanner();
+    recalculateSkillsTable();
+    syncNenCategoryFromSelect();
+    syncAdminQuickInputsFromSheet();
+    captureBaselineFields(collectSheetData().fields);
+    renderAdminCommandFunctionsBelow();
+    return;
   }
+
+  let effectiveFields = data.fields;
+  if (!skipSlotHydration) {
+    const slotFields = hydrateAccountSlotsFromFields(data.fields);
+    if (slotFields) {
+      effectiveFields = slotFields;
+    }
+    const cloudTickets = parseSupportTicketsFromFields(data.fields, state.user?.uid || "");
+    if (cloudTickets.length) {
+      state.supportTickets = cloudTickets;
+    }
+  }
+
+  state.activeNotice = parseActiveNoticeFromFields(data.fields);
+  scheduleNoticeExpiryCheck();
+  renderPlayerNoticeBanner();
 
   const mainEl = document.querySelector("main.container");
   if (!mainEl) return;
@@ -4868,42 +4390,29 @@ function applySheetData(data, preserveExistingNotice = false) {
   const controls = mainEl.querySelectorAll("input, select, textarea");
   controls.forEach((ctrl, index) => {
     if (!ctrl || ctrl.closest("#login-firebase")) return;
-    if (
-      ctrl.id === "hab-nome-input" ||
-      ctrl.id === "hab-tipo-input" ||
-      ctrl.id === "hab-custo-input" ||
-      ctrl.id === "hab-desc-input" ||
-      ctrl.id === "guilda-gasto-valor" ||
-      ctrl.id === "guilda-gasto-motivo" ||
-      ctrl.id === "suporte-mensagem"
-    ) {
-      return;
-    }
-
     const key = buildFieldKey(ctrl, index);
-    if (!isValidFieldKey(key) || !Object.prototype.hasOwnProperty.call(fields, key)) return;
+    if (!isValidFieldKey(key)) return;
+    if (!Object.prototype.hasOwnProperty.call(effectiveFields, key)) return;
 
-    const val = fields[key];
+    const savedVal = effectiveFields[key];
     if (ctrl.type === "checkbox") {
-      ctrl.checked = Boolean(val);
-    } else if (typeof val === "string" || typeof val === "number") {
-      ctrl.value = normalizeControlValue(ctrl, String(val));
+      ctrl.checked = Boolean(savedVal);
+    } else if (typeof savedVal === "string" || typeof savedVal === "number") {
+      ctrl.value = normalizeControlValue(ctrl, String(savedVal));
     }
   });
 
   parseAbilitiesFromHiddenInput();
   renderNenAbilitiesList();
 
-  const nenSelect = document.getElementById("categoria-principal-nen");
-  applyNenTheme(nenSelect ? nenSelect.value : "");
   recalculateSkillsTable();
-  captureBaselineFields(fields);
-  renderSiteReleaseNotesBanner();
-  renderPlayerNoticeBanner();
-  renderTopTicketTimerAndAutoNotice();
+  const normalizedFields = collectSheetData().fields;
+  captureBaselineFields(normalizedFields);
+  state.lastSavedSnapshot = computeFieldsSnapshot(normalizedFields);
+  syncNenCategoryFromSelect();
   syncAdminQuickInputsFromSheet();
-  renderAdminCommandFunctionsBelow();
   applySheetReadOnlyState();
+  renderAdminCommandFunctionsBelow();
 }
 
 function resetSheetFieldsToDefault() {
@@ -4913,26 +4422,34 @@ function resetSheetFieldsToDefault() {
   const controls = mainEl.querySelectorAll("input, select, textarea");
   controls.forEach((ctrl) => {
     if (!ctrl || ctrl.closest("#login-firebase")) return;
-    if (
-      ctrl.id === "hab-nome-input" ||
-      ctrl.id === "hab-tipo-input" ||
-      ctrl.id === "hab-custo-input" ||
-      ctrl.id === "hab-desc-input" ||
-      ctrl.id === "guilda-gasto-valor" ||
-      ctrl.id === "guilda-gasto-motivo" ||
-      ctrl.id === "suporte-mensagem"
-    ) {
-      return;
-    }
 
     if (ctrl.type === "checkbox") {
       ctrl.checked = false;
     } else if (ctrl.tagName === "SELECT") {
       ctrl.selectedIndex = 0;
     } else if (ctrl.type === "number") {
-      ctrl.value = Object.prototype.hasOwnProperty.call(NUMERIC_BOUNDS, ctrl.id)
-        ? NUMERIC_BOUNDS[ctrl.id].fallback
-        : "0";
+      if (ctrl.id === "def-total" || ctrl.id === "def-esquiva") {
+        ctrl.value = "11";
+      } else if (ctrl.id === "def-deslocamento") {
+        ctrl.value = "9";
+      } else if (
+        ctrl.id === "attr-agi" ||
+        ctrl.id === "attr-for" ||
+        ctrl.id === "attr-ca" ||
+        ctrl.id === "attr-int" ||
+        ctrl.id === "attr-vig" ||
+        ctrl.id === "nv-val"
+      ) {
+        ctrl.value = "1";
+      } else if (ctrl.id === "espacos-max") {
+        ctrl.value = "5";
+      } else if (ctrl.id === "hab-custo-input") {
+        ctrl.value = "2";
+      } else if (ctrl.id === "guilda-gasto-valor") {
+        ctrl.value = "10";
+      } else {
+        ctrl.value = "0";
+      }
     } else if (ctrl.id === "rank-val") {
       ctrl.value = "E";
     } else if (ctrl.id === "habilidades-nen-json") {
@@ -4945,607 +4462,306 @@ function resetSheetFieldsToDefault() {
   state.nenAbilities = [];
   state.lastAbilityFeedback = createSafeRecord();
   renderNenAbilitiesList();
-  applyNenTheme("");
   recalculateSkillsTable();
-  captureBaselineFields(createSafeRecord());
-  applySheetReadOnlyState();
+  state.lastSavedSnapshot = "";
+  syncNenCategoryFromSelect();
+  syncAdminQuickInputsFromSheet();
 }
 
-/* --------------------------------------------------------------------------
-   Armazenamento Local (apenas quando autenticado + LGPD aceito)
-   -------------------------------------------------------------------------- */
-function canUsePersistentLocalStorage() {
-  return Boolean(state.user) && !state.offlineMode && state.cookieConsentAccepted;
-}
-
-function clearLocalSheetCopy() {
+function saveLocalData(data) {
+  if (state.offlineMode) return;
+  if (!hasCookieConsent()) return;
   try {
-    localStorage.removeItem(STORAGE_KEYS.LOCAL_SHEET);
-  } catch {
-    // Falha ignorada
+    const serialized = JSON.stringify(data);
+    if (serialized.length > 500000) return;
+    sessionStorage.setItem(STORAGE_KEYS.LOCAL_SHEET, serialized);
+  } catch (err) {
+    console.warn("Não foi possível salvar na sessão da guia:", err);
   }
 }
 
-function writeLocalSheetCopy(data) {
-  if (!canUsePersistentLocalStorage()) {
-    clearLocalSheetCopy();
-    return;
-  }
+function loadLocalData() {
   try {
-    const serialized = JSON.stringify({
-      uid: state.user.uid,
-      fields: data.fields,
-      atualizadoEm: data.atualizadoEm || new Date().toISOString()
-    });
-    localStorage.setItem(STORAGE_KEYS.LOCAL_SHEET, serialized);
-  } catch {
-    // Falha ignorada se cota excedida
-  }
-}
-
-function readLocalSheetCopyForUser(uid) {
-  if (!canUsePersistentLocalStorage() || !uid) return null;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.LOCAL_SHEET);
-    if (!raw) return null;
+    const raw = sessionStorage.getItem(STORAGE_KEYS.LOCAL_SHEET);
+    if (!raw || raw.length > 500000) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || parsed.uid !== uid) return null;
+    if (!parsed || typeof parsed !== "object" || !parsed.fields || typeof parsed.fields !== "object") {
+      return null;
+    }
     return parsed;
   } catch {
     return null;
   }
 }
 
-/* --------------------------------------------------------------------------
-   Firebase Authentication & Cloud Firestore (com Retry e Sem Alarme na Abertura)
-   -------------------------------------------------------------------------- */
-async function loadFirebaseSdk() {
-  if (
-    state.firebaseModules &&
-    state.firebaseModules.appMod &&
-    state.firebaseModules.authMod &&
-    state.firebaseModules.firestoreMod
-  ) {
-    return state.firebaseModules;
+function clearLocalData() {
+  try {
+    sessionStorage.removeItem(STORAGE_KEYS.LOCAL_SHEET);
+  } catch {
+    // Ignora falha
   }
-
-  const baseUrl = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
-  let lastError = null;
-
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    try {
-      const [appMod, authMod, firestoreMod] = await Promise.all([
-        import(`${baseUrl}/firebase-app.js`),
-        import(`${baseUrl}/firebase-auth.js`),
-        import(`${baseUrl}/firebase-firestore.js`)
-      ]);
-
-      state.firebaseModules = { appMod, authMod, firestoreMod };
-      return state.firebaseModules;
-    } catch (err) {
-      lastError = err;
-      if (attempt < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-      }
-    }
-  }
-
-  throw lastError || new Error("Falha ao carregar módulos do Firebase.");
 }
 
-async function initFirebase() {
-  try {
-    if (state.firebaseReady && state.auth && state.db && state.firebaseModules) {
-      const { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, deleteUser } =
-        state.firebaseModules.authMod;
-      return { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, deleteUser };
-    }
-
-    const { appMod, authMod, firestoreMod } = await loadFirebaseSdk();
-    const { initializeApp, getApps, getApp } = appMod;
-    const {
-      getAuth,
-      setPersistence,
-      browserLocalPersistence,
-      onAuthStateChanged,
-      signInWithEmailAndPassword,
-      createUserWithEmailAndPassword,
-      signOut,
-      deleteUser
-    } = authMod;
-    const {
-      getFirestore,
-      doc,
-      getDoc,
-      setDoc,
-      deleteDoc,
-      collection,
-      getDocs,
-      onSnapshot
-    } = firestoreMod;
-
-    const app = getApps().length ? getApp() : initializeApp(FIREBASE_CONFIG);
-    const auth = getAuth(app);
-    try {
-      await setPersistence(auth, browserLocalPersistence);
-    } catch (persistErr) {
-      recordTechnicalError("Persistência Auth", persistErr);
-    }
-    const db = getFirestore(app);
-
-    state.auth = auth;
-    state.db = db;
-    state.firebaseModules = {
-      appMod,
-      authMod,
-      firestoreMod: { doc, getDoc, setDoc, deleteDoc, collection, getDocs, onSnapshot }
-    };
-    state.firebaseReady = true;
-
-    if (!state._authListenerAttached) {
-      state._authListenerAttached = true;
-      onAuthStateChanged(auth, async (user) => {
-        const gen = bumpSessionGeneration();
-        state.isSwitchingSession = true;
-        try {
-          if (user) {
-            state.user = user;
-            state.offlineMode = false;
-            resetSessionScopedState();
-            resetSheetFieldsToDefault();
-            state.adminRecentUids = loadRecentAdminUidsFromStorage();
-
-            const savedTarget = user.uid === ADMIN_UID ? loadAdminTargetUidFromStorage() : "";
-            state.adminTargetUid = savedTarget;
-            state.adminDraftUid = savedTarget;
-
-            updateAuthUI();
-            if (gen !== state.sessionGen) return;
-
-            state.isSwitchingSession = false;
-            const targetUid = getActiveTargetUid();
-            startNoticeRealtimeListener(targetUid);
-            startPresenceHeartbeat();
-            await loadFromFirestore(targetUid, Boolean(savedTarget && savedTarget !== user.uid), gen);
-          } else {
-            state.user = null;
-            resetSessionScopedState();
-            clearLocalSheetCopy();
-            updateAuthUI();
-          }
-        } catch (authStateErr) {
-          if (gen !== state.sessionGen) return;
-          const msg = recordTechnicalError("Estado de Autenticação", authStateErr);
-          setStatusBanner(msg, "error");
-          if (!state.user) {
-            setEntradaStatus(msg);
-          }
-        } finally {
-          if (gen === state.sessionGen) {
-            state.isSwitchingSession = false;
-          }
-        }
-      });
-    }
-
-    return {
-      signInWithEmailAndPassword,
-      createUserWithEmailAndPassword,
-      signOut,
-      deleteUser
-    };
-  } catch (err) {
-    state.firebaseReady = false;
-    recordTechnicalError("Inicialização Firebase", err);
-    return null;
-  }
+/* --------------------------------------------------------------------------
+   Firebase Authentication + Cloud Firestore
+   -------------------------------------------------------------------------- */
+function hasValidFirebaseConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") return false;
+  return ["apiKey", "authDomain", "projectId", "appId"].every(
+    (k) =>
+      typeof cfg[k] === "string" &&
+      cfg[k].trim().length > 5 &&
+      !cfg[k].includes("SUBSTITUA_") &&
+      !cfg[k].includes("SUA_")
+  );
 }
 
 function mapFirebaseAuthError(err) {
   const code = err && typeof err.code === "string" ? err.code : "";
   switch (code) {
     case "auth/invalid-email":
-      return "E-mail inválido.";
+      return "Formato de e-mail inválido.";
     case "auth/user-not-found":
     case "auth/wrong-password":
     case "auth/invalid-credential":
       return "E-mail ou senha incorretos.";
     case "auth/email-already-in-use":
-      return "Este e-mail já está cadastrado.";
+      return "Este e-mail já está cadastrado. Alterne para Entrar.";
     case "auth/weak-password":
-      return "A senha deve ter pelo menos 6 caracteres.";
-    case "auth/network-request-failed":
-      return "Falha de rede ao conectar ao Firebase.";
+      return "Escolha uma senha mais forte (mínimo de 6 caracteres).";
     case "auth/too-many-requests":
-      return "Muitas tentativas. Aguarde um momento e tente novamente.";
-    case "auth/requires-recent-login":
-      return "Por segurança, faça login novamente antes de excluir a conta.";
+      return "Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.";
+    case "auth/network-request-failed":
+      return "Erro de conexão com o servidor de autenticação do Firebase.";
     default:
-      return "Não foi possível concluir a autenticação.";
+      return `Falha na autenticação (${code || "erro-desconhecido"}).`;
   }
 }
 
-async function handleAuthSubmit(event) {
-  event.preventDefault();
-  if (event && event.isTrusted === false) return;
-
+async function checkEnvironmentBeforeLogin() {
   if (navigator.onLine === false) {
-    const msg = recordTechnicalError("Login / Cadastro", {
-      code: "offline-browser",
-      message: "Navegador sem conexão com a internet."
-    });
-    setEntradaStatus(msg);
+    throw Object.assign(new Error("Navegador sem conexão com a internet."), { code: "offline-browser" });
+  }
+}
+
+async function initFirebase() {
+  if (!hasValidFirebaseConfig(FIREBASE_CONFIG)) {
+    setEntradaStatus("Firebase não configurado. Use a opção Entrar offline/local.");
     return;
   }
-
-  const emailEl = document.getElementById("auth-email");
-  const passEl = document.getElementById("auth-password");
-  const submitBtn = document.getElementById("auth-submit-btn");
-
-  const email = sanitizeSingleLine(emailEl ? emailEl.value : "", 160);
-  const password = passEl ? String(passEl.value) : "";
-
-  if (!email || !password) {
-    setEntradaStatus("Preencha o e-mail e a senha.");
-    return;
-  }
-  if (password.length < 6) {
-    setEntradaStatus("A senha deve ter pelo menos 6 caracteres.");
-    return;
-  }
-
-  if (submitBtn) submitBtn.disabled = true;
-  state.isSwitchingSession = true;
-  setEntradaStatus(state.authMode === "register" ? "Criando conta..." : "Entrando...");
 
   try {
-    const authApi = await initFirebase();
-    if (!authApi || !state.auth) {
-      const msg = recordTechnicalError("Autenticação Firebase", {
-        code: "firebase-init-failed",
-        message: "Não foi possível inicializar o serviço de autenticação."
-      });
-      setEntradaStatus(msg);
-      return;
-    }
+    const baseUrl = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
+    const [{ initializeApp }, authMod, firestoreMod] = await Promise.all([
+      import(`${baseUrl}/firebase-app.js`),
+      import(`${baseUrl}/firebase-auth.js`),
+      import(`${baseUrl}/firebase-firestore.js`)
+    ]);
 
-    if (state.authMode === "register") {
-      await authApi.createUserWithEmailAndPassword(state.auth, email, password);
-      clearAuthSensitiveInputs();
-      setStatusBanner("Conta criada e sessão iniciada!", "success");
-    } else {
-      await authApi.signInWithEmailAndPassword(state.auth, email, password);
-      clearAuthSensitiveInputs();
-      setStatusBanner("Login realizado com sucesso!", "success");
-    }
-  } catch (err) {
-    const msg = recordTechnicalError(
-      state.authMode === "register" ? "Cadastro Firebase" : "Login Firebase",
-      err,
-      `E-mail: ${email}`
-    );
-    setEntradaStatus(msg);
-  } finally {
-    state.isSwitchingSession = false;
-    if (submitBtn) submitBtn.disabled = false;
-  }
-}
+    const app = initializeApp(FIREBASE_CONFIG);
+    const auth = authMod.getAuth(app);
 
-function handleEnterOfflineMode(event) {
-  if (event && event.isTrusted === false) return;
-  bumpSessionGeneration();
-  state.isSwitchingSession = false;
-  clearAuthSensitiveInputs();
-  state.user = null;
-  state.offlineMode = true;
-  resetSessionScopedState();
-  clearLocalSheetCopy();
-  resetSheetFieldsToDefault();
-  updateAuthUI();
-  setStatusBanner(
-    "Modo offline/local ativo: as informações não ficam salvas se você carregar a página novamente.",
-    "warning"
-  );
-}
-
-async function handleLogout(event) {
-  if (event && event.isTrusted === false) return;
-  bumpSessionGeneration();
-  state.isSwitchingSession = true;
-  clearAuthSensitiveInputs();
-  clearLocalSheetCopy();
-  state.offlineMode = false;
-  state.user = null;
-  resetSessionScopedState();
-  resetSheetFieldsToDefault();
-  updateAuthUI();
-
-  try {
-    const authApi = await initFirebase();
-    if (authApi && state.auth) {
-      await authApi.signOut(state.auth);
-    }
-  } catch (err) {
-    recordTechnicalError("Logout Firebase", err);
-  } finally {
-    state.isSwitchingSession = false;
-    setStatusBanner("Você saiu da conta.", "info");
-  }
-}
-
-function handleBackToEntryScreen(event) {
-  if (event && event.isTrusted === false) return;
-  if (state.user && !state.offlineMode) {
-    handleLogout(event);
-    return;
-  }
-  bumpSessionGeneration();
-  state.isSwitchingSession = false;
-  clearAuthSensitiveInputs();
-  clearLocalSheetCopy();
-  state.offlineMode = false;
-  resetSessionScopedState();
-  resetSheetFieldsToDefault();
-  updateAuthUI();
-}
-
-function handleGoToCloudLoginFromOffline(event) {
-  if (event && event.isTrusted === false) return;
-  bumpSessionGeneration();
-  state.isSwitchingSession = false;
-  clearAuthSensitiveInputs();
-  clearLocalSheetCopy();
-  state.offlineMode = false;
-  state.user = null;
-  resetSessionScopedState();
-  resetSheetFieldsToDefault();
-  setAuthMode("login");
-  updateAuthUI();
-}
-
-async function handleDeleteAccount(event) {
-  if (event && event.isTrusted === false) return;
-  if (!state.user || state.isDeleting) return;
-  state.isDeleting = true;
-
-  const confirmBtn = document.getElementById("auth-delete-confirm-btn");
-  if (confirmBtn) confirmBtn.disabled = true;
-
-  try {
-    const authApi = await initFirebase();
-    if (!authApi || !state.auth || !state.auth.currentUser) {
-      const msg = recordTechnicalError("Excluir Conta", {
-        code: "auth/no-current-user",
-        message: "Sessão Firebase não encontrada para exclusão."
-      });
-      setStatusBanner(msg, "error");
-      return;
-    }
-
-    const currentUser = state.auth.currentUser;
-    const uid = currentUser.uid;
-
-    bumpSessionGeneration();
-    state.isSwitchingSession = true;
-
-    if (state.firebaseReady && state.db && state.firebaseModules) {
-      const { doc, deleteDoc } = state.firebaseModules.firestoreMod;
-      await deleteDoc(doc(state.db, FIRESTORE_COLLECTION, uid));
-    }
-
-    await authApi.deleteUser(currentUser);
-
-    clearAuthSensitiveInputs();
-    clearLocalSheetCopy();
-    state.user = null;
-    state.offlineMode = false;
-    resetSessionScopedState();
-    resetSheetFieldsToDefault();
-    updateAuthUI();
-    setStatusBanner("Conta e ficha excluídas permanentemente.", "success");
-  } catch (err) {
-    const msg = recordTechnicalError("Excluir Conta Firebase", err);
-    setStatusBanner(msg, "error");
-  } finally {
-    state.isSwitchingSession = false;
-    state.isDeleting = false;
-    if (confirmBtn) confirmBtn.disabled = false;
-  }
-}
-
-async function handleClearCurrentSheet(event) {
-  if (event && event.isTrusted === false) return;
-  if (state.isDeleting) return;
-
-  if (isInspectionReadOnlyActive()) {
-    setStatusBanner("Desative 'Somente leitura' antes de excluir uma ficha.", "warning");
-    return;
-  }
-
-  const gen = state.sessionGen;
-  const boundUser = state.user;
-  const boundOffline = state.offlineMode;
-  const targetUid = boundUser && !boundOffline ? getActiveTargetUid() : "";
-
-  state.isDeleting = true;
-  const confirmBtn = document.getElementById("sheet-clear-confirm-btn");
-  if (confirmBtn) confirmBtn.disabled = true;
-
-  try {
-    if (state.saveTimer) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
-    }
-
-    resetSheetFieldsToDefault();
-    saveCurrentFormIntoActiveSlotMemory();
-    clearLocalSheetCopy();
-    state.lastSavedSnapshot = "";
-    hideConfirmationBoxes();
-
-    if (boundUser && !boundOffline) {
-      if (state.firebaseReady && state.db && state.firebaseModules && targetUid) {
-        const emptyPayload = buildSanitizedCloudPayload();
-        await enqueueFirestoreWrite(targetUid, async () => {
-          const { doc, setDoc } = state.firebaseModules.firestoreMod;
-          await setDoc(doc(state.db, FIRESTORE_COLLECTION, targetUid), emptyPayload);
-        });
-        if (gen === state.sessionGen && state.user?.uid === boundUser.uid && !state.offlineMode) {
-          state.lastCloudWriteAt = Date.now();
-          state.lastSavedSnapshot = JSON.stringify(emptyPayload.fields);
-          captureBaselineFields(emptyPayload.fields);
+    if (typeof authMod.setPersistence === "function") {
+      try {
+        if (authMod.browserLocalPersistence) {
+          await authMod.setPersistence(auth, authMod.browserLocalPersistence);
+        } else if (authMod.browserSessionPersistence) {
+          await authMod.setPersistence(auth, authMod.browserSessionPersistence);
+        }
+      } catch {
+        if (authMod.browserSessionPersistence) {
+          await authMod.setPersistence(auth, authMod.browserSessionPersistence).catch(() => {});
         }
       }
-      if (gen === state.sessionGen && state.user?.uid === boundUser.uid && !state.offlineMode) {
-        setStatusBanner(
-          isCurrentUserAdmin() && state.adminTargetUid
-            ? `Ficha do UID ${targetUid} apagada na nuvem.`
-            : "Ficha apagada da tela, do navegador e da nuvem. Sua conta continua ativa.",
-          "success"
-        );
+    }
+
+    state.auth = auth;
+    state.db = firestoreMod.getFirestore(app);
+    state.firebaseModules = Object.freeze({ authMod, firestoreMod });
+    state.firebaseReady = true;
+
+    authMod.onAuthStateChanged(state.auth, async (user) => {
+      state.user = user || null;
+      if (user) {
+        state.offlineMode = false;
+        if (user.uid === ADMIN_UID) {
+          state.adminTargetUid = loadAdminTargetUidFromStorage();
+          state.adminDraftUid = state.adminTargetUid;
+          state.adminRecentUids = loadRecentAdminUidsFromStorage();
+          if (state.adminTargetUid) recordRecentAdminUid(state.adminTargetUid);
+        } else {
+          state.adminTargetUid = "";
+          state.adminDraftUid = "";
+          state.adminRecentUids = [];
+          state.adminReadOnly = false;
+          state.adminActiveCommand = "";
+          state.adminAllCommandsActive = false;
+          saveAdminTargetUidToStorage("");
+        }
+        clearAuthSensitiveInputs();
+        setEntradaStatus("");
+      } else {
+        stopPresenceHeartbeat();
+        stopNoticeRealtimeListener();
+        state.adminTargetUid = "";
+        state.adminDraftUid = "";
+        state.adminRecentUids = [];
+        state.adminReadOnly = false;
+        state.adminActiveCommand = "";
+        state.adminAllCommandsActive = false;
+        state.activeNotice = null;
+        scheduleNoticeExpiryCheck();
+        saveAdminTargetUidToStorage("");
       }
-    } else if (gen === state.sessionGen) {
-      setStatusBanner("Ficha apagada da tela local.", "info");
-    }
+      updateAuthUI();
+      updateScreenAccess();
+      if (user) {
+        startPresenceHeartbeat();
+        if (!state.isDeleting) {
+          const targetUid = getActiveTargetUid() || user.uid;
+          const isRemoteTarget = user.uid === ADMIN_UID && targetUid && targetUid !== user.uid;
+          startNoticeRealtimeListener(targetUid);
+          await loadFromFirestore(targetUid, isRemoteTarget);
+        }
+      } else if (!state.offlineMode) {
+        resetSheetFieldsToDefault();
+      }
+    });
   } catch (err) {
-    if (gen === state.sessionGen) {
-      const msg = recordTechnicalError("Excluir Ficha", err);
-      setStatusBanner(msg, "error");
-    }
-  } finally {
-    state.isDeleting = false;
-    if (confirmBtn) confirmBtn.disabled = false;
+    state.firebaseReady = false;
+    const msg = recordTechnicalError("Inicializar Firebase", err);
+    setEntradaStatus(msg);
   }
 }
 
-async function loadFromFirestore(targetUidOverride = "", isAdminInspectingOther = false, expectedGen = state.sessionGen) {
-  if (!state.user || state.offlineMode || expectedGen !== state.sessionGen) return;
-  const targetUid = sanitizeTargetUid(targetUidOverride) || state.user.uid;
+/* --------------------------------------------------------------------------
+   Persistência no Cloud Firestore + SessionStorage da Guia
+   -------------------------------------------------------------------------- */
+async function loadFromFirestore(uidToLoad, isRemoteTarget = false) {
+  const targetUid = sanitizeTargetUid(uidToLoad);
+  if (!targetUid) return;
 
   if (!state.firebaseReady || !state.db || !state.firebaseModules) {
-    if (!isAdminInspectingOther && expectedGen === state.sessionGen) {
-      const localFallback = readLocalSheetCopyForUser(state.user.uid);
-      if (localFallback) {
-        applySheetData(localFallback);
-        state.lastSavedSnapshot = JSON.stringify(localFallback.fields || {});
-        setStatusBanner("Firebase indisponível: carregada cópia local deste navegador.", "warning");
-      }
+    if (!isRemoteTarget) {
+      const localData = loadLocalData();
+      if (localData) applySheetData(localData, false);
     }
     return;
   }
 
-  try {
-    const { doc, getDoc } = state.firebaseModules.firestoreMod;
-    const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
-    const snap = await getDoc(docRef);
-    if (expectedGen !== state.sessionGen || !state.user || state.offlineMode) return;
+  const { doc, getDoc } = state.firebaseModules.firestoreMod;
+  const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
 
+  try {
+    const snap = await getDoc(docRef);
     if (snap.exists()) {
       const cloudData = snap.data();
-      applySheetData(cloudData);
-      state.lastSavedSnapshot = JSON.stringify((cloudData && cloudData.fields) || {});
-      if (!isAdminInspectingOther) {
-        writeLocalSheetCopy(cloudData);
+      resetSheetFieldsToDefault();
+      applySheetData(cloudData, Boolean(isRemoteTarget));
+      if (!isRemoteTarget) {
+        saveLocalData(cloudData);
       }
       setStatusBanner(
-        isAdminInspectingOther
-          ? `Ficha do jogador (${targetUid}) carregada da nuvem.`
-          : "Ficha carregada da nuvem.",
+        isRemoteTarget
+          ? `Ficha do UID ${targetUid} carregada da nuvem.`
+          : "Ficha carregada e sincronizada com a nuvem.",
         "success"
       );
     } else {
       resetSheetFieldsToDefault();
-      state.lastSavedSnapshot = "";
-      if (!isAdminInspectingOther) {
-        const localData = readLocalSheetCopyForUser(state.user.uid);
-        if (localData) {
-          applySheetData(localData);
-          setStatusBanner("Nenhuma ficha na nuvem ainda: carregada cópia local.", "info");
+      if (!isRemoteTarget) {
+        const localData = loadLocalData();
+        if (localData && localData.fields && Object.keys(localData.fields).length > 0) {
+          applySheetData(localData, false);
+          setStatusBanner("Dados locais restaurados. Clique em 'Salvar na nuvem' para sincronizar.", "info");
         } else {
-          setStatusBanner("Nenhuma ficha salva ainda. Preencha e salve sua ficha.", "info");
+          setStatusBanner("Nova ficha pronta. Preencha os campos para salvar automaticamente.", "info");
         }
       } else {
-        setStatusBanner(`Nenhuma ficha encontrada na nuvem para o UID ${targetUid}.`, "info");
+        setStatusBanner(`Nenhuma ficha salva encontrada para o UID ${targetUid}.`, "info");
       }
     }
   } catch (err) {
-    if (expectedGen !== state.sessionGen || !state.user || state.offlineMode) return;
-    const msg = recordTechnicalError("Carregar Ficha Firestore", err, `Alvo: ${targetUid}`);
-    if (!isAdminInspectingOther) {
-      const localFallback = readLocalSheetCopyForUser(state.user.uid);
-      if (localFallback) {
-        applySheetData(localFallback);
-        setStatusBanner(`${msg} | Carregada cópia local.`, "warning");
-        return;
-      }
+    if (!isRemoteTarget) {
+      const localData = loadLocalData();
+      if (localData) applySheetData(localData, false);
     }
+    const msg = recordTechnicalError("Carregar Ficha (Firestore)", err, `Alvo: ${targetUid}`);
     setStatusBanner(msg, "error");
   }
 }
 
-async function persistSheet(showFeedback = false) {
+async function persistSheet(forceImmediate = false) {
   if (isInspectionReadOnlyActive()) {
-    if (showFeedback) {
-      setStatusBanner("Modo somente leitura ativo: alterações não são salvas.", "warning");
-    }
+    setStatusBanner("Modo somente leitura ativo: alterações não foram salvas.", "warning");
     return;
   }
 
-  if (!state.user || state.offlineMode || state.isSwitchingSession) {
-    if (showFeedback) {
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+
+  const payload = buildSanitizedCloudPayload();
+  const snapshot = computeFieldsSnapshot(payload.fields);
+
+  if (!forceImmediate && snapshot && snapshot === state.lastSavedSnapshot) {
+    return;
+  }
+
+  if (state.offlineMode) {
+    state.lastSavedSnapshot = snapshot;
+    captureBaselineFields(payload.fields);
+    if (forceImmediate) {
       setStatusBanner(
-        state.offlineMode
-          ? "Modo offline/local: alterações ficam apenas nesta sessão e não são salvas ao recarregar."
-          : "Faça login ou entre no modo offline/local para usar a ficha.",
+        "Modo offline/local ativo: os dados permanecem apenas nesta aba e serão perdidos ao recarregar.",
         "warning"
       );
     }
     return;
   }
 
-  if (navigator.onLine === false) {
-    if (showFeedback) {
-      const msg = recordTechnicalError("Salvar Ficha", {
-        code: "offline-browser",
-        message: "Sem conexão com a internet para salvar na nuvem."
-      });
-      setStatusBanner(msg, "error");
-    }
-    return;
-  }
-
-  const gen = state.sessionGen;
-  const boundAuthUid = state.user.uid;
-  const payload = buildSanitizedCloudPayload();
-  const snapshot = JSON.stringify(payload.fields);
-
-  if (!showFeedback && snapshot === state.lastSavedSnapshot) {
-    return;
-  }
-
-  const now = Date.now();
-  const elapsedSinceWrite = now - state.lastCloudWriteAt;
-  if (!showFeedback && elapsedSinceWrite < MIN_CLOUD_SAVE_INTERVAL_MS) {
-    scheduleAutoSave(MIN_CLOUD_SAVE_INTERVAL_MS - elapsedSinceWrite + 150);
+  if (!state.user || !state.user.uid) {
+    const msg = recordTechnicalError(
+      "Salvar Ficha",
+      { code: "auth/no-current-user", message: "Nenhum usuário autenticado no Firebase Auth." }
+    );
+    setStatusBanner(msg, "error");
     return;
   }
 
   const targetUid = getActiveTargetUid();
-  if (!targetUid) return;
-  const isAdminInspectingOther = Boolean(isCurrentUserAdmin() && targetUid !== boundAuthUid);
+  if (!targetUid) {
+    const msg = recordTechnicalError(
+      "Salvar Ficha",
+      { code: "invalid-target-uid", message: "UID de destino inválido ou vazio." }
+    );
+    setStatusBanner(msg, "error");
+    return;
+  }
 
-  if (!isAdminInspectingOther) {
-    writeLocalSheetCopy(payload);
+  const isRemoteTarget = isCurrentUserAdmin() && targetUid !== state.user.uid;
+  if (!isRemoteTarget) {
+    saveLocalData(payload);
   }
 
   if (!state.firebaseReady || !state.db || !state.firebaseModules) {
-    if (showFeedback) {
-      const msg = recordTechnicalError("Salvar Ficha Firestore", {
-        code: "firestore-not-ready",
-        message: "Cliente Firestore não inicializado."
-      });
+    state.lastSavedSnapshot = snapshot;
+    captureBaselineFields(payload.fields);
+    const msg = recordTechnicalError(
+      "Salvar Ficha",
+      { code: "firestore/not-initialized", message: "SDK do Firestore ainda não foi inicializado." }
+    );
+    if (forceImmediate) {
       setStatusBanner(msg, "error");
     }
+    return;
+  }
+
+  const now = Date.now();
+  const elapsed = now - state.lastCloudWriteAt;
+  if (!forceImmediate && elapsed < MIN_CLOUD_SAVE_INTERVAL_MS) {
+    scheduleAutoSave(MIN_CLOUD_SAVE_INTERVAL_MS - elapsed + 100);
     return;
   }
 
@@ -5555,40 +4771,49 @@ async function persistSheet(showFeedback = false) {
   }
 
   state.isSaving = true;
-  state.lastCloudWriteAt = Date.now();
+  if (forceImmediate) {
+    setStatusBanner("Salvando ficha na nuvem...", "info");
+  }
 
   try {
     await enqueueFirestoreWrite(targetUid, async () => {
-      if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) return;
       const { doc, setDoc } = state.firebaseModules.firestoreMod;
-      await setDoc(doc(state.db, FIRESTORE_COLLECTION, targetUid), payload);
+      const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
+      await setDoc(docRef, payload);
     });
 
-    if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) return;
+    state.lastCloudWriteAt = Date.now();
     state.lastSavedSnapshot = snapshot;
     captureBaselineFields(payload.fields);
-    if (showFeedback) {
+
+    if (state.adminActiveCommand === "/diff") {
+      handleAdminShowDiff();
+    }
+
+    if (forceImmediate) {
       setStatusBanner(
-        isAdminInspectingOther
-          ? `Ficha do UID ${targetUid} salva na nuvem!`
-          : "Ficha salva na nuvem com sucesso!",
+        isRemoteTarget
+          ? `Alterações salvas na nuvem para o UID ${targetUid}.`
+          : "Ficha salva na nuvem com sucesso.",
         "success"
       );
     }
   } catch (err) {
-    if (gen !== state.sessionGen || !state.user || state.user.uid !== boundAuthUid || state.offlineMode) return;
-    const msg = recordTechnicalError("Salvar Ficha Firestore", err, `Alvo: ${targetUid}`);
-    if (showFeedback) {
-      setStatusBanner(msg, "error");
-    }
+    const fieldCount = Object.keys(payload.fields || {}).length;
+    const payloadBytes = JSON.stringify(payload).length;
+    const msg = recordTechnicalError(
+      "Salvar Ficha (Firestore)",
+      err,
+      `Alvo: ${targetUid} | Campos: ${fieldCount} | Tamanho: ${payloadBytes} bytes`
+    );
+    setStatusBanner(msg, "error");
   } finally {
     state.isSaving = false;
   }
 }
 
-function scheduleAutoSave(delayMs = 1500) {
-  if (isInspectionReadOnlyActive() || state.isSwitchingSession) return;
-  if (!state.user || state.offlineMode) return;
+function scheduleAutoSave(delayMs = 1300) {
+  if (isInspectionReadOnlyActive()) return;
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
   }
@@ -5599,369 +4824,539 @@ function scheduleAutoSave(delayMs = 1500) {
 }
 
 /* --------------------------------------------------------------------------
-   Eventos e Inicialização
+   Autenticação Firebase (Login, Cadastro, Sair, Limpar Ficha, Excluir Conta)
    -------------------------------------------------------------------------- */
-function bindEvents() {
-  const authForm = document.getElementById("auth-form");
-  const toggleModeBtn = document.getElementById("auth-toggle-mode");
-  const togglePassBtn = document.getElementById("auth-toggle-password");
-  const offlineBtn = document.getElementById("btn-entrar-offline");
-  const backEntryBtn = document.getElementById("btn-voltar-entrada");
-  const goCloudFromOfflineBtn = document.getElementById("btn-ir-login-nuvem");
-  const syncBtn = document.getElementById("auth-sync-btn");
-  const logoutBtn = document.getElementById("auth-logout-btn");
-  const deleteOpenBtn = document.getElementById("auth-delete-open-btn");
-  const deleteCancelBtn = document.getElementById("auth-delete-cancel-btn");
-  const deleteConfirmBtn = document.getElementById("auth-delete-confirm-btn");
-  const clearOpenBtn = document.getElementById("sheet-clear-open-btn");
-  const clearCancelBtn = document.getElementById("sheet-clear-cancel-btn");
-  const clearConfirmBtn = document.getElementById("sheet-clear-confirm-btn");
-  const clearOfflineBtn = document.getElementById("sheet-clear-offline-btn");
-  const saveSheetBtn = document.getElementById("btn-save-sheet");
-  const lgpdBtn = document.getElementById("lgpd-accept-btn");
-  const nenSelect = document.getElementById("categoria-principal-nen");
-  const rodapeDetailsBtn = document.getElementById("btn-rodape-detalhes");
-
-  const slotSelect = document.getElementById("ficha-slot-select");
-  const newSlotBtn = document.getElementById("btn-novo-slot-ficha");
-  const delSlotBtn = document.getElementById("btn-excluir-slot-ficha");
-  const addAbilityBtn = document.getElementById("btn-adicionar-habilidade");
-  const exportJsonBtn = document.getElementById("btn-exportar-json-usuario");
-  const importJsonBtn = document.getElementById("btn-importar-json-usuario");
-  const importJsonInput = document.getElementById("input-arquivo-json-usuario");
-  const printPdfBtn = document.getElementById("btn-imprimir-ficha-pdf");
-  const spendCoinsBtn = document.getElementById("btn-guilda-gastar-moedas");
-  const refreshOnlineBtn = document.getElementById("btn-atualizar-online");
-
-  const openSupportEntryBtn = document.getElementById("btn-abrir-suporte-entrada");
-  const openSupportNavBtn = document.getElementById("btn-abrir-suporte");
-  const openSupportSessionBtn = document.getElementById("btn-abrir-suporte-sessao");
-  const openSupportOfflineBtn = document.getElementById("btn-abrir-suporte-offline");
-  const openSupportFooterBtn = document.getElementById("btn-abrir-suporte-rodape");
-  const closeSupportBtn = document.getElementById("btn-fechar-suporte");
-  const supportForm = document.getElementById("suporte-form");
-  const copySupportBtn = document.getElementById("btn-copiar-suporte");
-  const supportModal = document.getElementById("suporte-modal");
-
-  if (authForm) authForm.addEventListener("submit", handleAuthSubmit);
-  if (toggleModeBtn) {
-    toggleModeBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      setAuthMode(state.authMode === "login" ? "register" : "login");
-      setEntradaStatus("");
-    });
+function updatePasswordVisibilityUI() {
+  const passInput = document.getElementById("auth-password");
+  const toggleBtn = document.getElementById("auth-toggle-password");
+  if (passInput) {
+    passInput.type = state.showPassword ? "text" : "password";
   }
+  if (toggleBtn) {
+    toggleBtn.textContent = state.showPassword ? "Ocultar" : "Mostrar";
+    toggleBtn.setAttribute("aria-pressed", state.showPassword ? "true" : "false");
+  }
+}
+
+function updateAuthModeUI() {
+  const submitBtn = document.getElementById("auth-submit-btn");
+  const toggleModeBtn = document.getElementById("auth-toggle-mode");
+  const passInput = document.getElementById("auth-password");
+
+  const isRegister = state.authMode === "register";
+  if (submitBtn) {
+    submitBtn.textContent = isRegister ? "Criar conta e entrar" : "Entrar";
+  }
+  if (toggleModeBtn) {
+    toggleModeBtn.textContent = isRegister ? "Já tenho conta (Entrar)" : "Criar nova conta";
+  }
+  if (passInput) {
+    passInput.setAttribute("autocomplete", isRegister ? "new-password" : "current-password");
+  }
+}
+
+function updateAuthUI() {
+  const loggedInBox = document.getElementById("auth-logged-in");
+  const offlineBox = document.getElementById("offline-session-box");
+  const userEmailEl = document.getElementById("auth-user-email");
+
+  if (state.user) {
+    if (loggedInBox) loggedInBox.hidden = false;
+    if (offlineBox) offlineBox.hidden = true;
+    if (userEmailEl) {
+      const label = state.user.email
+        ? `${state.user.email} (UID: ${state.user.uid})`
+        : state.user.uid || "Agente";
+      renderSafeText(userEmailEl, label, 180);
+    }
+  } else if (state.offlineMode) {
+    if (loggedInBox) loggedInBox.hidden = true;
+    if (offlineBox) offlineBox.hidden = false;
+    if (userEmailEl) userEmailEl.textContent = "";
+  } else {
+    if (loggedInBox) loggedInBox.hidden = true;
+    if (offlineBox) offlineBox.hidden = true;
+    if (userEmailEl) userEmailEl.textContent = "";
+  }
+}
+
+async function handleAuthFormSubmit(event) {
+  event.preventDefault();
+  if (event && event.isTrusted === false) return;
+
+  const emailEl = document.getElementById("auth-email");
+  const passEl = document.getElementById("auth-password");
+  const submitBtn = document.getElementById("auth-submit-btn");
+
+  const email = sanitizeSingleLine(emailEl ? emailEl.value : "", 160);
+  const password = String(passEl ? passEl.value : "");
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    setEntradaStatus("Informe um endereço de e-mail válido.");
+    if (emailEl) emailEl.focus();
+    return;
+  }
+
+  if (password.length < 6) {
+    setEntradaStatus("A senha deve ter pelo menos 6 caracteres.");
+    if (passEl) passEl.focus();
+    return;
+  }
+
+  if (!state.firebaseReady || !state.auth || !state.firebaseModules) {
+    setEntradaStatus("Conectando ao Firebase... Aguarde um instante ou use o modo offline/local.");
+    await initFirebase();
+    if (!state.firebaseReady || !state.auth || !state.firebaseModules) {
+      return;
+    }
+  }
+
+  if (submitBtn) submitBtn.disabled = true;
+  setEntradaStatus(
+    state.authMode === "register" ? "Criando sua conta no Firebase..." : "Entrando na sua conta..."
+  );
+
+  try {
+    await checkEnvironmentBeforeLogin();
+    const { signInWithEmailAndPassword, createUserWithEmailAndPassword } =
+      state.firebaseModules.authMod;
+
+    if (state.authMode === "register") {
+      await createUserWithEmailAndPassword(state.auth, email, password);
+    } else {
+      await signInWithEmailAndPassword(state.auth, email, password);
+    }
+  } catch (err) {
+    const msg = recordTechnicalError("Autenticação Firebase", err);
+    setEntradaStatus(msg);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+async function handleSignOut(event) {
+  if (event && event.isTrusted === false) return;
+
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  stopPresenceHeartbeat();
+  stopNoticeRealtimeListener();
+
+  if (state.user && state.firebaseReady && state.auth && state.firebaseModules) {
+    try {
+      await persistSheet(true);
+      await state.firebaseModules.authMod.signOut(state.auth);
+    } catch (err) {
+      const msg = recordTechnicalError("Encerrar Sessão", err);
+      setStatusBanner(msg, "error");
+      return;
+    }
+  }
+
+  state.user = null;
+  state.offlineMode = false;
+  state.adminTargetUid = "";
+  state.adminDraftUid = "";
+  state.adminReadOnly = false;
+  state.activeNotice = null;
+  scheduleNoticeExpiryCheck();
+  saveAdminTargetUidToStorage("");
+  clearAuthSensitiveInputs();
+  setStatusBanner("");
+  setEntradaStatus("");
+  updateAuthUI();
+  updateScreenAccess();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+async function handleConfirmClearSheet(event) {
+  if (event && event.isTrusted === false) return;
+
+  const confirmBox = document.getElementById("sheet-clear-confirm-box");
+  if (confirmBox) confirmBox.hidden = true;
+
+  if (isInspectionReadOnlyActive()) {
+    setStatusBanner("Desative 'Somente leitura' antes de excluir a ficha.", "warning");
+    return;
+  }
+
+  resetSheetFieldsToDefault();
+  saveCurrentFormIntoActiveSlotMemory();
+  state.activeNotice = null;
+  scheduleNoticeExpiryCheck();
+  renderPlayerNoticeBanner();
+  renderAdminCommandFunctionsBelow();
+
+  if (state.offlineMode || !state.user) {
+    clearLocalData();
+    setStatusBanner("Ficha limpa na sessão offline/local.", "success");
+    return;
+  }
+
+  const targetUid = getActiveTargetUid();
+  const isRemoteTarget = isCurrentUserAdmin() && targetUid !== state.user.uid;
+  if (!isRemoteTarget) {
+    clearLocalData();
+  }
+
+  if (state.firebaseReady && state.db && state.firebaseModules && targetUid) {
+    try {
+      const slotKeys = Object.keys(state.accountSlots.slots || {});
+      if (slotKeys.length > 1) {
+        await persistSheet(true);
+        setStatusBanner("Ficha atual zerada mantendo as demais fichas da conta.", "success");
+      } else {
+        await enqueueFirestoreWrite(targetUid, async () => {
+          const { doc, deleteDoc } = state.firebaseModules.firestoreMod;
+          await deleteDoc(doc(state.db, FIRESTORE_COLLECTION, targetUid));
+        });
+        state.lastSavedSnapshot = "";
+        setStatusBanner("Ficha excluída da nuvem e zerada com sucesso.", "success");
+      }
+    } catch (err) {
+      const msg = recordTechnicalError("Excluir Ficha (Firestore)", err, `Alvo: ${targetUid}`);
+      setStatusBanner(msg, "error");
+    }
+  }
+}
+
+async function handleConfirmDeleteAccount(event) {
+  if (event && event.isTrusted === false) return;
+  if (!state.user || !state.firebaseReady || !state.auth || !state.firebaseModules) return;
+
+  const confirmBox = document.getElementById("auth-delete-confirm-box");
+  if (confirmBox) confirmBox.hidden = true;
+
+  const currentUser = state.user;
+  const uid = currentUser.uid;
+  state.isDeleting = true;
+  stopPresenceHeartbeat();
+  stopNoticeRealtimeListener();
+
+  try {
+    if (state.db) {
+      await enqueueFirestoreWrite(uid, async () => {
+        const { doc, deleteDoc } = state.firebaseModules.firestoreMod;
+        await deleteDoc(doc(state.db, FIRESTORE_COLLECTION, uid));
+      });
+    }
+
+    await state.firebaseModules.authMod.deleteUser(currentUser);
+    clearLocalData();
+    resetSheetFieldsToDefault();
+    state.user = null;
+    state.offlineMode = false;
+    state.adminTargetUid = "";
+    saveAdminTargetUidToStorage("");
+    updateAuthUI();
+    updateScreenAccess();
+    setEntradaStatus("Conta e ficha excluídas permanentemente.");
+  } catch (err) {
+    const msg = recordTechnicalError("Excluir Conta", err);
+    setStatusBanner(msg, "error");
+  } finally {
+    state.isDeleting = false;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Inicialização e Eventos da Interface
+   -------------------------------------------------------------------------- */
+function bindUIEvents() {
+  const authForm = document.getElementById("auth-form");
+  if (authForm) {
+    authForm.addEventListener("submit", handleAuthFormSubmit);
+  }
+
+  const togglePassBtn = document.getElementById("auth-toggle-password");
   if (togglePassBtn) {
-    togglePassBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
+    togglePassBtn.addEventListener("click", () => {
       state.showPassword = !state.showPassword;
       updatePasswordVisibilityUI();
     });
   }
-  if (offlineBtn) offlineBtn.addEventListener("click", handleEnterOfflineMode);
-  if (backEntryBtn) backEntryBtn.addEventListener("click", handleBackToEntryScreen);
-  if (goCloudFromOfflineBtn) goCloudFromOfflineBtn.addEventListener("click", handleGoToCloudLoginFromOffline);
 
-  if (syncBtn) {
-    syncBtn.addEventListener("click", async (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      if (state.saveTimer) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
-      await persistSheet(true);
+  const toggleModeBtn = document.getElementById("auth-toggle-mode");
+  if (toggleModeBtn) {
+    toggleModeBtn.addEventListener("click", () => {
+      state.authMode = state.authMode === "login" ? "register" : "login";
+      setEntradaStatus("");
+      updateAuthModeUI();
     });
   }
 
-  if (logoutBtn) logoutBtn.addEventListener("click", handleLogout);
+  const offlineBtn = document.getElementById("btn-entrar-offline");
+  if (offlineBtn) {
+    offlineBtn.addEventListener("click", enterOfflineTemporaryMode);
+  }
 
-  if (deleteOpenBtn) {
-    deleteOpenBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      const delBox = document.getElementById("auth-delete-confirm-box");
-      const clearBox = document.getElementById("sheet-clear-confirm-box");
-      if (clearBox) clearBox.hidden = true;
-      if (delBox) delBox.hidden = false;
-    });
+  const voltarEntradaBtn = document.getElementById("btn-voltar-entrada");
+  if (voltarEntradaBtn) {
+    voltarEntradaBtn.addEventListener("click", handleSignOut);
   }
-  if (deleteCancelBtn) {
-    deleteCancelBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      hideConfirmationBoxes();
-    });
-  }
-  if (deleteConfirmBtn) deleteConfirmBtn.addEventListener("click", handleDeleteAccount);
 
-  if (clearOpenBtn) {
-    clearOpenBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      const clearBox = document.getElementById("sheet-clear-confirm-box");
-      const delBox = document.getElementById("auth-delete-confirm-box");
-      if (delBox) delBox.hidden = true;
-      if (clearBox) clearBox.hidden = false;
-    });
+  const irLoginNuvemBtn = document.getElementById("btn-ir-login-nuvem");
+  if (irLoginNuvemBtn) {
+    irLoginNuvemBtn.addEventListener("click", handleSignOut);
   }
-  if (clearCancelBtn) {
-    clearCancelBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      hideConfirmationBoxes();
-    });
-  }
-  if (clearConfirmBtn) clearConfirmBtn.addEventListener("click", handleClearCurrentSheet);
-  if (clearOfflineBtn) clearOfflineBtn.addEventListener("click", handleClearCurrentSheet);
 
+  const logoutBtn = document.getElementById("auth-logout-btn");
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", handleSignOut);
+  }
+
+  const saveSheetBtn = document.getElementById("btn-save-sheet");
   if (saveSheetBtn) {
-    saveSheetBtn.addEventListener("click", async (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      if (state.saveTimer) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
-      await persistSheet(true);
-    });
+    saveSheetBtn.addEventListener("click", () => persistSheet(true));
   }
 
-  if (lgpdBtn) {
-    lgpdBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      saveCookieConsent();
-    });
-  }
-  window.__aceitarLgpdArkan = saveCookieConsent;
-
-  if (rodapeDetailsBtn) {
-    rodapeDetailsBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      const painel = document.getElementById("rodape-painel-lgpd");
-      const rodape = document.getElementById("rodape-criador");
-      if (!painel) return;
-      const isExpanded = rodapeDetailsBtn.getAttribute("aria-expanded") === "true";
-      const nextExpanded = !isExpanded;
-      painel.hidden = !nextExpanded;
-      rodapeDetailsBtn.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
-      if (rodape) rodape.classList.toggle("rodape-destacado", nextExpanded);
-    });
+  const syncBtn = document.getElementById("auth-sync-btn");
+  if (syncBtn) {
+    syncBtn.addEventListener("click", () => persistSheet(true));
   }
 
   [
-    openSupportEntryBtn,
-    openSupportNavBtn,
-    openSupportSessionBtn,
-    openSupportOfflineBtn,
-    openSupportFooterBtn
-  ].forEach((btn) => {
-    if (!btn) return;
-    btn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      openSupportModal();
+    "btn-abrir-suporte-entrada",
+    "btn-abrir-suporte",
+    "btn-abrir-suporte-sessao",
+    "btn-abrir-suporte-offline",
+    "btn-abrir-suporte-rodape"
+  ].forEach((btnId) => {
+    const btn = document.getElementById(btnId);
+    if (btn) {
+      btn.addEventListener("click", openSupportModal);
+    }
+  });
+
+  const closeSupportBtn = document.getElementById("btn-fechar-suporte");
+  if (closeSupportBtn) {
+    closeSupportBtn.addEventListener("click", closeSupportModal);
+  }
+
+  const supportModal = document.getElementById("suporte-modal");
+  if (supportModal) {
+    supportModal.addEventListener("click", (e) => {
+      if (e.target === supportModal) {
+        closeSupportModal();
+      }
+    });
+  }
+
+  const supportForm = document.getElementById("suporte-form");
+  if (supportForm) {
+    supportForm.addEventListener("submit", handleSupportFormSubmit);
+  }
+
+  const copySupportBtn = document.getElementById("btn-copiar-suporte");
+  if (copySupportBtn) {
+    copySupportBtn.addEventListener("click", handleCopySupportDiagnostic);
+  }
+
+  const refreshOnlineBtn = document.getElementById("btn-atualizar-online");
+  if (refreshOnlineBtn) {
+    refreshOnlineBtn.addEventListener("click", refreshAdminOnlineUsersTable);
+  }
+
+  const clearOpenBtn = document.getElementById("sheet-clear-open-btn");
+  const clearBox = document.getElementById("sheet-clear-confirm-box");
+  const clearConfirmBtn = document.getElementById("sheet-clear-confirm-btn");
+  const clearCancelBtn = document.getElementById("sheet-clear-cancel-btn");
+  if (clearOpenBtn && clearBox) {
+    clearOpenBtn.addEventListener("click", () => {
+      clearBox.hidden = !clearBox.hidden;
+    });
+  }
+  if (clearCancelBtn && clearBox) {
+    clearCancelBtn.addEventListener("click", () => {
+      clearBox.hidden = true;
+    });
+  }
+  if (clearConfirmBtn) {
+    clearConfirmBtn.addEventListener("click", handleConfirmClearSheet);
+  }
+
+  const clearOfflineBtn = document.getElementById("sheet-clear-offline-btn");
+  if (clearOfflineBtn) {
+    clearOfflineBtn.addEventListener("click", handleConfirmClearSheet);
+  }
+
+  const deleteOpenBtn = document.getElementById("auth-delete-open-btn");
+  const deleteBox = document.getElementById("auth-delete-confirm-box");
+  const deleteConfirmBtn = document.getElementById("auth-delete-confirm-btn");
+  const deleteCancelBtn = document.getElementById("auth-delete-cancel-btn");
+  if (deleteOpenBtn && deleteBox) {
+    deleteOpenBtn.addEventListener("click", () => {
+      deleteBox.hidden = !deleteBox.hidden;
+    });
+  }
+  if (deleteCancelBtn && deleteBox) {
+    deleteCancelBtn.addEventListener("click", () => {
+      deleteBox.hidden = true;
+    });
+  }
+  if (deleteConfirmBtn) {
+    deleteConfirmBtn.addEventListener("click", handleConfirmDeleteAccount);
+  }
+
+  const nenSelect = document.getElementById("categoria-principal-nen");
+  if (nenSelect) {
+    nenSelect.addEventListener("change", () => {
+      syncNenCategoryFromSelect();
+      scheduleAutoSave();
+    });
+  }
+
+  document.querySelectorAll(".nen-node[data-nen-node]").forEach((node) => {
+    node.addEventListener("click", () => {
+      if (isInspectionReadOnlyActive()) return;
+      const key = node.getAttribute("data-nen-node") || "";
+      if (nenSelect && key) {
+        nenSelect.value = key;
+      }
+      applyNenCategoryTheme(key);
+      scheduleAutoSave();
     });
   });
 
-  if (closeSupportBtn) {
-    closeSupportBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      closeSupportModal();
-    });
-  }
-  if (supportModal) {
-    supportModal.addEventListener("click", (ev) => {
-      if (ev.target === supportModal) closeSupportModal();
-    });
-  }
-  if (supportForm) supportForm.addEventListener("submit", handleSupportFormSubmit);
-  if (copySupportBtn) {
-    copySupportBtn.addEventListener("click", (ev) => {
-      if (ev && ev.isTrusted === false) return;
-      handleCopySupportDiagnostic();
-    });
+  const addHabBtn = document.getElementById("btn-adicionar-habilidade");
+  if (addHabBtn) {
+    addHabBtn.addEventListener("click", handleAddNenAbility);
   }
 
-  if (slotSelect) {
-    slotSelect.addEventListener("change", () => handleSwitchAccountSlot(slotSelect.value));
+  const exportJsonBtn = document.getElementById("btn-exportar-json-usuario");
+  if (exportJsonBtn) {
+    exportJsonBtn.addEventListener("click", handleUserExportJson);
   }
-  if (newSlotBtn) newSlotBtn.addEventListener("click", handleCreateNewAccountSlot);
-  if (delSlotBtn) delSlotBtn.addEventListener("click", handleDeleteCurrentAccountSlot);
-  if (addAbilityBtn) addAbilityBtn.addEventListener("click", handleAddNenAbility);
 
-  if (exportJsonBtn) exportJsonBtn.addEventListener("click", handleUserExportJson);
-  if (importJsonBtn && importJsonInput) {
-    importJsonBtn.addEventListener("click", () => importJsonInput.click());
-    importJsonInput.addEventListener("change", handleUserImportJsonFile);
-  }
+  const printPdfBtn = document.getElementById("btn-imprimir-ficha-pdf");
   if (printPdfBtn) {
     printPdfBtn.addEventListener("click", () => {
-      recalculateSkillsTable();
       window.print();
     });
   }
 
-  if (spendCoinsBtn) {
-    spendCoinsBtn.addEventListener("click", () => {
+  const autoCalcCheck = document.getElementById("auto-calc-status");
+  if (autoCalcCheck) {
+    autoCalcCheck.addEventListener("change", () => {
+      recalculateSkillsTable();
+      scheduleAutoSave();
+    });
+  }
+
+  const spendGuildBtn = document.getElementById("btn-guilda-gastar-moedas");
+  if (spendGuildBtn) {
+    spendGuildBtn.addEventListener("click", () => {
       const valEl = document.getElementById("guilda-gasto-valor");
       const reasonEl = document.getElementById("guilda-gasto-motivo");
-      const amount = Math.max(1, Math.trunc(Number(valEl?.value) || 0));
-      const reason = sanitizeSingleLine(reasonEl?.value || "Gasto na Guilda", 80) || "Gasto na Guilda";
-      if (spendGuildCoins(amount, reason) && reasonEl) {
-        reasonEl.value = "";
+      const amount = Math.max(1, Math.trunc(Number(valEl ? valEl.value : 0) || 0));
+      const reason = sanitizeSingleLine(reasonEl ? reasonEl.value : "", 80) || "Gasto na Guilda";
+      if (spendGuildCoins(amount, reason)) {
+        if (reasonEl) reasonEl.value = "";
       }
     });
   }
 
-  if (refreshOnlineBtn) {
-    refreshOnlineBtn.addEventListener("click", () => {
-      refreshAdminOnlineUsersTable();
-      refreshAdminSupportInbox();
+  const importJsonInput = document.getElementById("input-arquivo-json-usuario");
+  if (importJsonInput) {
+    importJsonInput.addEventListener("change", handleUserImportJsonFile);
+  }
+
+  const importJsonBtn = document.getElementById("btn-importar-json-usuario");
+  if (importJsonBtn && importJsonInput) {
+    importJsonBtn.addEventListener("click", () => {
+      importJsonInput.click();
     });
   }
 
-  document.querySelectorAll(".nen-node[data-nen-node]").forEach((nodeEl) => {
-    const activateNode = () => {
-      const catKey = nodeEl.getAttribute("data-nen-node") || "";
-      const label = NEN_LABELS[catKey];
-      if (!label || !nenSelect) return;
-      nenSelect.value = label;
-      applyNenTheme(label);
-      scheduleAutoSave();
-    };
-    nodeEl.addEventListener("click", activateNode);
-    nodeEl.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        activateNode();
-      }
-    });
-  });
-
-  if (nenSelect) {
-    nenSelect.addEventListener("change", () => {
-      applyNenTheme(nenSelect.value);
-      scheduleAutoSave();
-    });
+  const slotSelect = document.getElementById("ficha-slot-select");
+  if (slotSelect) {
+    slotSelect.addEventListener("change", (e) => handleSwitchAccountSlot(e.target.value));
   }
 
-  const navLinks = document.querySelectorAll(".topo .aba-btn[data-secao-alvo]");
-  navLinks.forEach((link) => {
-    link.addEventListener("click", (ev) => {
-      const targetId = link.getAttribute("data-secao-alvo");
-      if (!targetId) return;
-      ev.preventDefault();
-      setActiveSectionIndicator(targetId, { syncPresence: true });
-      const targetEl = document.getElementById(targetId);
-      if (targetEl) {
-        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+  const newSlotBtn = document.getElementById("btn-novo-slot-ficha");
+  if (newSlotBtn) {
+    newSlotBtn.addEventListener("click", handleCreateNewAccountSlot);
+  }
+
+  const delSlotBtn = document.getElementById("btn-excluir-slot-ficha");
+  if (delSlotBtn) {
+    delSlotBtn.addEventListener("click", handleDeleteCurrentAccountSlot);
+  }
+
+  const lgpdBtn = document.getElementById("lgpd-accept-btn");
+  if (lgpdBtn) {
+    lgpdBtn.addEventListener("click", aceitarLgpdBanner);
+  }
+
+  const footerDetailsBtn = document.getElementById("btn-rodape-detalhes");
+  const footerPanel = document.getElementById("rodape-painel-lgpd");
+  if (footerDetailsBtn && footerPanel) {
+    footerDetailsBtn.addEventListener("click", () => {
+      const nextHidden = !footerPanel.hidden;
+      footerPanel.hidden = nextHidden;
+      footerDetailsBtn.setAttribute("aria-expanded", nextHidden ? "false" : "true");
     });
-  });
+  }
 
   const mainEl = document.querySelector("main.container");
   if (mainEl) {
-    mainEl.addEventListener("input", (event) => {
-      const ctrl = event.target;
-      if (!ctrl || ctrl.closest("#login-firebase")) return;
-      if (
-        ctrl.id === "hab-nome-input" ||
-        ctrl.id === "hab-tipo-input" ||
-        ctrl.id === "hab-custo-input" ||
-        ctrl.id === "hab-desc-input" ||
-        ctrl.id === "guilda-gasto-valor" ||
-        ctrl.id === "guilda-gasto-motivo" ||
-        ctrl.id === "suporte-mensagem"
-      ) {
-        return;
-      }
-      if (isInspectionReadOnlyActive()) return;
-
-      if (
-        ctrl.closest("#tabela-pericias") ||
-        ctrl.closest(".atributos-grid") ||
-        ctrl.closest(".grid-nv") ||
-        ctrl.closest(".barra-carga") ||
-        ctrl.closest(".coluna-defesa") ||
-        ctrl.id === "auto-calc-status"
-      ) {
-        recalculateSkillsTable();
-      }
-      syncAdminQuickInputsFromSheet();
+    mainEl.addEventListener("input", (e) => {
+      const target = e.target;
+      if (!target || target.closest("#login-firebase")) return;
+      recalculateSkillsTable();
       scheduleAutoSave();
     });
 
-    mainEl.addEventListener("change", (event) => {
-      const ctrl = event.target;
-      if (!ctrl || ctrl.closest("#login-firebase")) return;
-      if (
-        ctrl.id === "hab-nome-input" ||
-        ctrl.id === "hab-tipo-input" ||
-        ctrl.id === "hab-custo-input" ||
-        ctrl.id === "hab-desc-input" ||
-        ctrl.id === "guilda-gasto-valor" ||
-        ctrl.id === "guilda-gasto-motivo" ||
-        ctrl.id === "suporte-mensagem"
-      ) {
-        return;
-      }
-      if (isInspectionReadOnlyActive()) return;
-
-      if (ctrl.id === "categoria-principal-nen") {
-        applyNenTheme(ctrl.value);
-      } else if (
-        ctrl.closest("#tabela-pericias") ||
-        ctrl.closest(".atributos-grid") ||
-        ctrl.closest(".grid-nv") ||
-        ctrl.closest(".barra-carga") ||
-        ctrl.closest(".coluna-defesa") ||
-        ctrl.id === "auto-calc-status"
-      ) {
-        recalculateSkillsTable();
-      }
-      syncAdminQuickInputsFromSheet();
+    mainEl.addEventListener("change", (e) => {
+      const target = e.target;
+      if (!target || target.closest("#login-firebase")) return;
+      recalculateSkillsTable();
       scheduleAutoSave();
     });
   }
 
+  document.querySelectorAll(".abas .aba-btn[data-secao-alvo]").forEach((link) => {
+    link.addEventListener("click", () => {
+      const targetId = link.dataset.secaoAlvo || "dados-agente";
+      setActiveSectionIndicator(targetId);
+    });
+  });
+
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
-      if (state.saveTimer) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
-      if (!state.isSwitchingSession && state.user && !state.offlineMode) {
-        persistSheet(false);
-      }
-    } else if (document.visibilityState === "visible" && state.user && !state.offlineMode && !state.isSwitchingSession) {
-      sendPresenceHeartbeat();
-      if (isCurrentUserAdmin()) {
-        refreshAdminOnlineUsersTable();
-        refreshAdminSupportInbox();
+    if (document.visibilityState === "visible") {
+      pruneExpiredNoticeInMemory();
+      renderPlayerNoticeBanner();
+      renderAdminCommandFunctionsBelow();
+      if (state.user && !state.offlineMode) {
+        sendPresenceHeartbeat();
       }
     }
   });
+
+  window.addEventListener("focus", () => {
+    pruneExpiredNoticeInMemory();
+    renderPlayerNoticeBanner();
+    renderAdminCommandFunctionsBelow();
+  });
+
+  window.addEventListener("scroll", scheduleScrollSectionSync, { passive: true });
+  window.addEventListener("resize", scheduleScrollSectionSync, { passive: true });
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  initConsoleSecurityGuard();
   initGlobalErrorHandlers();
-  ensureErrorDiagnosticBox();
+  initConsoleSecurityGuard();
   hardenExternalLinks();
-  loadCookieConsent();
   loadSupportTicketsLocal();
-  setAuthMode("login");
-  updatePasswordVisibilityUI();
+  setLgpdBannerVisibility(hasCookieConsent());
   renderGuildShopCatalog();
   syncSlotDropdownUI();
-  renderNenAbilitiesList();
-  applyNenTheme("");
-  recalculateSkillsTable();
-  captureBaselineFields(createSafeRecord());
-  ensureSiteReleaseNotesBannerElement();
-  ensureAdminBarElement();
-  ensurePlayerNoticeBannerElement();
-  ensureTopTicketHudElement();
-  ensureAdminSupportInboxElement();
-  renderSiteReleaseNotesBanner();
-  renderPlayerNoticeBanner();
-  renderTopTicketTimerAndAutoNotice();
+  updatePasswordVisibilityUI();
+  updateAuthModeUI();
   updateAuthUI();
-  setActiveSectionIndicator("dados-agente", { syncPresence: false });
-  bindEvents();
+  updateScreenAccess();
+  bindUIEvents();
   initFirebase();
 });
