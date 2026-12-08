@@ -39,19 +39,18 @@ const STORAGE_KEYS = Object.freeze({
   COOKIE_CONSENT: "ordem_de_arkan_lgpd_v1",
   ADMIN_TARGET_UID: "ordem_de_arkan_admin_target_uid_v1",
   ADMIN_RECENT_UIDS: "ordem_de_arkan_admin_recent_uids_v1",
-  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v1",
+  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v2",
   SUPPORT_TICKETS: "ordem_de_arkan_support_tickets_v1"
 });
 
+// Mantenha aqui APENAS os itens da atualização atual e altere `version` a cada nova publicação
 const SITE_RELEASE_NOTE = Object.freeze({
-  version: "2026-12-07-isolamento-abas-diagnostico",
+  version: "2026-12-07-hud-e-novidades-limpas",
   title: "Novidades da Atualização",
   subtitle: "Dezembro de 2026",
   items: Object.freeze([
-    "Isolamento real de sessão por guia/aba, incluindo abas duplicadas no navegador.",
-    "Diagnóstico detalhado de erros em tempo real (código Firebase, UID, rede e falhas internas).",
-    "Mensagens do administrador em tempo real sem precisar recarregar a página.",
-    "Canal de Suporte e caixa de chamados (concluir/excluir) para o administrador."
+    "Aviso de chamado e cronômetros atualizados sem piscar ou recarregar a cada segundo.",
+    "Nota de atualizações exibindo apenas os itens da versão atual, sem acumular avisos antigos."
   ])
 });
 
@@ -234,6 +233,10 @@ const NUMERIC_BOUNDS = Object.freeze({
 });
 
 const uidWriteQueues = new Map();
+
+let lastRenderedHudSignature = "";
+let lastRenderedNoticeSignature = "";
+let lastRenderedReleaseNoteSignature = "";
 
 function createDefaultAccountSlots() {
   return {
@@ -423,6 +426,9 @@ function resetIsolatedSessionState(options = {}) {
   state.supportTickets = [];
   state.adminInboxTickets = [];
   state.accountSlots = createDefaultAccountSlots();
+  lastRenderedHudSignature = "";
+  lastRenderedNoticeSignature = "";
+  lastRenderedReleaseNoteSignature = "";
 
   const errBox = document.getElementById("debug-error-box");
   const errList = document.getElementById("debug-error-list");
@@ -950,28 +956,47 @@ function applyTicketStatusAutoMessage(ticketOrStatus) {
   renderTopTicketHud();
 }
 
+function applyNoticeBoxStyle(msgBox, status) {
+  const isWaiting = status === "waiting";
+  const isRunning = status === "running";
+  msgBox.style.cssText = [
+    "margin-top: 8px",
+    "padding: 8px 11px",
+    "border-radius: 8px",
+    "font-weight: 700",
+    isWaiting
+      ? "background: rgba(120, 68, 16, 0.6); border: 1px solid rgba(251, 191, 36, 0.65); color: #fde68a;"
+      : isRunning
+        ? "background: rgba(14, 74, 110, 0.65); border: 1px solid rgba(56, 189, 248, 0.65); color: #e0f2fe;"
+        : "background: rgba(20, 83, 65, 0.65); border: 1px solid rgba(52, 211, 153, 0.65); color: #d1fae5;"
+  ].join(";");
+}
+
 function ensureTopTicketHudElement() {
   const dadosAgenteSec = document.getElementById("dados-agente");
-  if (!dadosAgenteSec || !dadosAgenteSec.parentNode) return;
+  if (!dadosAgenteSec || !dadosAgenteSec.parentNode) return null;
 
   if (!document.getElementById("arkan-ticket-hud-styles")) {
     const styleEl = document.createElement("style");
     styleEl.id = "arkan-ticket-hud-styles";
     styleEl.textContent = `
       @keyframes arkanChamadoSlideIn {
-        0% { opacity: 0; transform: translateY(-8px) scale(0.99); }
-        100% { opacity: 1; transform: translateY(0) scale(1); }
+        0% { opacity: 0; transform: translateY(-6px); }
+        100% { opacity: 1; transform: translateY(0); }
       }
       @keyframes arkanChamadoGlow {
-        0%, 100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.28); }
-        50% { box-shadow: 0 0 16px 2px rgba(56, 189, 248, 0.18); }
+        0%, 100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.22); }
+        50% { box-shadow: 0 0 14px 2px rgba(56, 189, 248, 0.14); }
       }
       @keyframes arkanChamadoPulseDot {
         0%, 100% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.35; transform: scale(0.75); }
+        50% { opacity: 0.4; transform: scale(0.8); }
       }
       .arkan-chamado-hud-anim {
-        animation: arkanChamadoSlideIn 0.28s ease-out, arkanChamadoGlow 2.4s ease-in-out infinite;
+        animation: arkanChamadoGlow 2.6s ease-in-out infinite;
+      }
+      .arkan-chamado-slide-once {
+        animation: arkanChamadoSlideIn 0.24s ease-out;
       }
       .arkan-chamado-dot {
         display: inline-block;
@@ -980,7 +1005,7 @@ function ensureTopTicketHudElement() {
         border-radius: 50%;
         background: #38bdf8;
         margin-right: 7px;
-        animation: arkanChamadoPulseDot 1.1s ease-in-out infinite;
+        animation: arkanChamadoPulseDot 1.2s ease-in-out infinite;
       }
     `;
     document.head.appendChild(styleEl);
@@ -1003,21 +1028,57 @@ function ensureTopTicketHudElement() {
       "color: #f0f9ff",
       "font-size: 13px"
     ].join(";");
+
+    const topRow = document.createElement("div");
+    topRow.id = "top-ticket-hud-timer-row";
+    topRow.hidden = true;
+    topRow.style.cssText = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;";
+
+    const titleWrap = document.createElement("div");
+    const dot = document.createElement("span");
+    dot.className = "arkan-chamado-dot";
+    const strong = document.createElement("strong");
+    strong.id = "top-ticket-hud-title";
+    titleWrap.appendChild(dot);
+    titleWrap.appendChild(strong);
+
+    const clockWrap = document.createElement("div");
+    clockWrap.id = "top-ticket-hud-clock";
+    clockWrap.style.cssText = "font-family: monospace; font-size: 12.5px; color: #bae6fd;";
+
+    topRow.appendChild(titleWrap);
+    topRow.appendChild(clockWrap);
+
+    const msgBox = document.createElement("div");
+    msgBox.id = "top-ticket-hud-notice";
+    msgBox.hidden = true;
+
+    box.appendChild(topRow);
+    box.appendChild(msgBox);
   }
 
   if (box.nextElementSibling !== dadosAgenteSec) {
     dadosAgenteSec.parentNode.insertBefore(box, dadosAgenteSec);
   }
+
+  return box;
 }
 
 function renderTopTicketHud() {
-  ensureTopTicketHudElement();
-  const box = document.getElementById("top-ticket-hud-box");
+  const box = ensureTopTicketHudElement();
   if (!box) return;
+
+  const topRow = document.getElementById("top-ticket-hud-timer-row");
+  const titleEl = document.getElementById("top-ticket-hud-title");
+  const clockEl = document.getElementById("top-ticket-hud-clock");
+  const msgBox = document.getElementById("top-ticket-hud-notice");
+  if (!topRow || !titleEl || !clockEl || !msgBox) return;
 
   const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
   if (!hasSession) {
     box.hidden = true;
+    lastRenderedHudSignature = "";
+    lastRenderedNoticeSignature = "";
     return;
   }
 
@@ -1031,61 +1092,65 @@ function renderTopTicketHud() {
 
   if (!activeTicket && !notice) {
     box.hidden = true;
-    box.innerHTML = "";
+    topRow.hidden = true;
+    msgBox.hidden = true;
+    lastRenderedHudSignature = "";
+    lastRenderedNoticeSignature = "";
     return;
   }
 
+  const wasHidden = box.hidden;
   box.hidden = false;
-  box.innerHTML = "";
 
   if (activeTicket) {
     const { waitMs, runMs, status } = computeTicketLiveDurationsMs(activeTicket, Date.now());
-    const topRow = document.createElement("div");
-    topRow.style.cssText = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;";
+    const statusLabel = formatTicketStatusLabel(status);
+    const titleText = `Chamado [${statusLabel}]: ${activeTicket.subject}`;
+    const clockText = `⏳ Em espera: ${formatDurationClock(waitMs)} | ⚙️ Executando: ${formatDurationClock(runMs)}`;
 
-    const titleWrap = document.createElement("div");
-    const dot = document.createElement("span");
-    dot.className = "arkan-chamado-dot";
-    const strong = document.createElement("strong");
-    strong.textContent = `Chamado [${formatTicketStatusLabel(status)}]: ${activeTicket.subject}`;
-    titleWrap.appendChild(dot);
-    titleWrap.appendChild(strong);
-
-    const clockWrap = document.createElement("div");
-    clockWrap.style.cssText = "font-family: monospace; font-size: 12.5px; color: #bae6fd;";
-    clockWrap.textContent = `⏳ Em espera: ${formatDurationClock(waitMs)} | ⚙️ Executando: ${formatDurationClock(runMs)}`;
-
-    topRow.appendChild(titleWrap);
-    topRow.appendChild(clockWrap);
-    box.appendChild(topRow);
+    topRow.hidden = false;
+    if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
+    if (clockEl.textContent !== clockText) clockEl.textContent = clockText;
+  } else {
+    topRow.hidden = true;
   }
 
   if (notice && notice.text) {
-    const msgBox = document.createElement("div");
-    const isWaiting = notice.status === "waiting";
-    const isRunning = notice.status === "running";
-    msgBox.style.cssText = [
-      "margin-top: 8px",
-      "padding: 8px 11px",
-      "border-radius: 8px",
-      "font-weight: 700",
-      "animation: arkanChamadoSlideIn 0.25s ease-out",
-      isWaiting
-        ? "background: rgba(120, 68, 16, 0.6); border: 1px solid rgba(251, 191, 36, 0.65); color: #fde68a;"
-        : isRunning
-          ? "background: rgba(14, 74, 110, 0.65); border: 1px solid rgba(56, 189, 248, 0.65); color: #e0f2fe;"
-          : "background: rgba(20, 83, 65, 0.65); border: 1px solid rgba(52, 211, 153, 0.65); color: #d1fae5;"
-    ].join(";");
+    const minsLeft = notice.status === "done" && notice.expiresAt
+      ? Math.max(1, Math.ceil((notice.expiresAt - Date.now()) / 60000))
+      : 0;
+    const noticeText = notice.status === "done" && notice.expiresAt
+      ? `${notice.text} (some em ~${minsLeft} min)`
+      : notice.text;
 
-    if (notice.status === "done" && notice.expiresAt) {
-      const minsLeft = Math.max(1, Math.ceil((notice.expiresAt - Date.now()) / 60000));
-      msgBox.textContent = `${notice.text} (some em ~${minsLeft} min)`;
-    } else {
-      msgBox.textContent = notice.text;
+    const noticeSignature = `${notice.status}|${notice.text}`;
+    const statusChanged = noticeSignature !== lastRenderedNoticeSignature;
+
+    msgBox.hidden = false;
+    if (statusChanged) {
+      applyNoticeBoxStyle(msgBox, notice.status);
+      msgBox.classList.remove("arkan-chamado-slide-once");
+      void msgBox.offsetWidth;
+      msgBox.classList.add("arkan-chamado-slide-once");
+      lastRenderedNoticeSignature = noticeSignature;
     }
 
-    box.appendChild(msgBox);
+    if (msgBox.textContent !== noticeText) {
+      msgBox.textContent = noticeText;
+    }
+  } else {
+    msgBox.hidden = true;
+    msgBox.textContent = "";
+    lastRenderedNoticeSignature = "";
   }
+
+  const nextHudSignature = `${activeTicket ? activeTicket.id : "none"}|${notice ? notice.status : "none"}`;
+  if (wasHidden && nextHudSignature !== lastRenderedHudSignature) {
+    box.classList.remove("arkan-chamado-hud-anim");
+    void box.offsetWidth;
+    box.classList.add("arkan-chamado-hud-anim");
+  }
+  lastRenderedHudSignature = nextHudSignature;
 }
 
 function startTicketLiveClock() {
@@ -1964,94 +2029,127 @@ function updateAdminOnlineSectionVisibility() {
 /* --------------------------------------------------------------------------
    Nota de Atualizações do Site (Para todos, incluindo Admin, dispensável)
    -------------------------------------------------------------------------- */
-function isCurrentReleaseNoteDismissed() {
+function readDismissedReleaseVersion() {
   try {
-    const savedVer = sessionStorage.getItem(getSessionScopedKey(STORAGE_KEYS.DISMISSED_RELEASE_NOTE)) || "";
-    return savedVer === SITE_RELEASE_NOTE.version;
+    return localStorage.getItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE) || "";
   } catch {
-    return false;
+    return "";
   }
 }
 
-function dismissCurrentReleaseNote() {
+function writeDismissedReleaseVersion(version) {
   try {
-    sessionStorage.setItem(getSessionScopedKey(STORAGE_KEYS.DISMISSED_RELEASE_NOTE), SITE_RELEASE_NOTE.version);
+    localStorage.setItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE, version);
   } catch {
-    // Ignora falha de armazenamento
+    // Ignora caso o storage esteja bloqueado
   }
+}
+
+function isCurrentReleaseNoteDismissed() {
+  return readDismissedReleaseVersion() === SITE_RELEASE_NOTE.version;
+}
+
+function dismissCurrentReleaseNote() {
+  writeDismissedReleaseVersion(SITE_RELEASE_NOTE.version);
   renderSiteReleaseNotesBanner();
 }
 
 function ensureSiteReleaseNotesBannerElement() {
-  if (document.getElementById("site-release-notes-banner")) return;
-  const appFicha = document.getElementById("app-ficha");
-  const mainEl = document.querySelector("main.container");
-  const anchorParent = mainEl && mainEl.parentNode ? mainEl.parentNode : appFicha;
-  if (!anchorParent) return;
+  let banner = document.getElementById("site-release-notes-banner");
+  if (!banner) {
+    const appFicha = document.getElementById("app-ficha");
+    const mainEl = document.querySelector("main.container");
+    const anchorParent = mainEl && mainEl.parentNode ? mainEl.parentNode : appFicha;
+    if (!anchorParent) return null;
 
-  const banner = document.createElement("aside");
-  banner.id = "site-release-notes-banner";
-  banner.className = "site-release-notes-banner";
-  banner.hidden = true;
-  banner.setAttribute("role", "region");
-  banner.setAttribute("aria-label", "Nota de atualizações do site");
+    banner = document.createElement("aside");
+    banner.id = "site-release-notes-banner";
+    banner.className = "site-release-notes-banner";
+    banner.hidden = true;
+    banner.setAttribute("role", "region");
+    banner.setAttribute("aria-label", "Nota de atualizações do site");
 
-  if (mainEl && mainEl.parentNode === anchorParent) {
-    anchorParent.insertBefore(banner, mainEl);
-  } else {
-    anchorParent.appendChild(banner);
+    if (mainEl && mainEl.parentNode === anchorParent) {
+      anchorParent.insertBefore(banner, mainEl);
+    } else {
+      anchorParent.appendChild(banner);
+    }
   }
+
+  if (!document.getElementById("site-release-notes-lista")) {
+    banner.innerHTML = "";
+
+    const topRow = document.createElement("div");
+    topRow.className = "site-release-notes-top";
+
+    const titleEl = document.createElement("strong");
+    titleEl.id = "site-release-notes-title";
+    titleEl.className = "site-release-notes-titulo";
+
+    const metaEl = document.createElement("span");
+    metaEl.id = "site-release-notes-date";
+    metaEl.className = "site-release-notes-meta";
+
+    topRow.appendChild(titleEl);
+    topRow.appendChild(metaEl);
+
+    const ul = document.createElement("ul");
+    ul.id = "site-release-notes-lista";
+    ul.className = "site-release-notes-lista";
+
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "site-release-notes-acoes";
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn-arkan btn-azul btn-mini";
+    dismissBtn.textContent = "Dispensar aviso";
+    dismissBtn.addEventListener("click", dismissCurrentReleaseNote);
+
+    actionsRow.appendChild(dismissBtn);
+
+    banner.appendChild(topRow);
+    banner.appendChild(ul);
+    banner.appendChild(actionsRow);
+  }
+
+  return banner;
 }
 
 function renderSiteReleaseNotesBanner() {
-  ensureSiteReleaseNotesBannerElement();
-  const banner = document.getElementById("site-release-notes-banner");
+  const banner = ensureSiteReleaseNotesBannerElement();
   if (!banner) return;
+
+  const titleEl = document.getElementById("site-release-notes-title");
+  const dateEl = document.getElementById("site-release-notes-date");
+  const listEl = document.getElementById("site-release-notes-lista");
+  if (!listEl) return;
 
   const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
   if (!hasSession || isCurrentReleaseNoteDismissed()) {
     banner.hidden = true;
+    lastRenderedReleaseNoteSignature = "";
     return;
   }
 
-  banner.innerHTML = "";
+  const items = Array.isArray(SITE_RELEASE_NOTE.items) ? SITE_RELEASE_NOTE.items : [];
+  const signature = `${SITE_RELEASE_NOTE.version}|${SITE_RELEASE_NOTE.title || ""}|${SITE_RELEASE_NOTE.subtitle || ""}|${items.join("||")}`;
 
-  const topRow = document.createElement("div");
-  topRow.className = "site-release-notes-top";
+  if (signature !== lastRenderedReleaseNoteSignature) {
+    if (titleEl) renderSafeText(titleEl, SITE_RELEASE_NOTE.title || "Novidades da Atualização", 120);
+    if (dateEl) renderSafeText(dateEl, SITE_RELEASE_NOTE.subtitle || "", 80);
 
-  const titleEl = document.createElement("strong");
-  titleEl.className = "site-release-notes-titulo";
-  titleEl.textContent = SITE_RELEASE_NOTE.title;
+    listEl.innerHTML = "";
+    const fragment = document.createDocumentFragment();
+    items.forEach((txt) => {
+      const li = document.createElement("li");
+      renderSafeText(li, txt, 240);
+      fragment.appendChild(li);
+    });
+    listEl.appendChild(fragment);
+    lastRenderedReleaseNoteSignature = signature;
+  }
 
-  const metaEl = document.createElement("span");
-  metaEl.className = "site-release-notes-meta";
-  metaEl.textContent = SITE_RELEASE_NOTE.subtitle;
-
-  topRow.appendChild(titleEl);
-  topRow.appendChild(metaEl);
-
-  const ul = document.createElement("ul");
-  ul.className = "site-release-notes-lista";
-  SITE_RELEASE_NOTE.items.forEach((txt) => {
-    const li = document.createElement("li");
-    li.textContent = txt;
-    ul.appendChild(li);
-  });
-
-  const actionsRow = document.createElement("div");
-  actionsRow.className = "site-release-notes-acoes";
-
-  const dismissBtn = document.createElement("button");
-  dismissBtn.type = "button";
-  dismissBtn.className = "btn-arkan btn-azul btn-mini";
-  dismissBtn.textContent = "Dispensar aviso";
-  dismissBtn.addEventListener("click", dismissCurrentReleaseNote);
-
-  actionsRow.appendChild(dismissBtn);
-
-  banner.appendChild(topRow);
-  banner.appendChild(ul);
-  banner.appendChild(actionsRow);
   banner.hidden = false;
 }
 
@@ -5962,46 +6060,26 @@ function bindEvents() {
     newSlotBtn.addEventListener("click", handleCreateNewAccountSlot);
   }
 
-  const delSlotBtn = document.getElementById("btn-excluir-slot-ficha");
+  const delSlotBtn = document.getElementById("btn-remover-slot-ficha");
   if (delSlotBtn) {
     delSlotBtn.addEventListener("click", handleDeleteCurrentAccountSlot);
   }
 
-  const exportJsonBtn = document.getElementById("btn-exportar-json-usuario");
+  const exportJsonBtn = document.getElementById("btn-exportar-json");
   if (exportJsonBtn) {
     exportJsonBtn.addEventListener("click", handleUserExportJson);
   }
 
-  const importJsonBtn = document.getElementById("btn-importar-json-usuario");
-  const importJsonInput = document.getElementById("input-arquivo-json-usuario");
-  if (importJsonBtn && importJsonInput) {
-    importJsonBtn.addEventListener("click", () => {
-      if (isInspectionReadOnlyActive()) {
-        setStatusBanner("Desative 'Somente leitura' antes de importar um JSON.", "warning");
-        return;
-      }
-      importJsonInput.click();
-    });
+  const importJsonInput = document.getElementById("input-importar-json");
+  if (importJsonInput) {
     importJsonInput.addEventListener("change", handleUserImportJsonFile);
   }
 
-  const printPdfBtn = document.getElementById("btn-imprimir-ficha-pdf");
+  const printPdfBtn = document.getElementById("btn-imprimir-ficha");
   if (printPdfBtn) {
     printPdfBtn.addEventListener("click", () => {
+      recalculateSkillsTable();
       window.print();
-    });
-  }
-
-  const spendCoinsBtn = document.getElementById("btn-guilda-gastar-moedas");
-  if (spendCoinsBtn) {
-    spendCoinsBtn.addEventListener("click", () => {
-      const valEl = document.getElementById("guilda-gasto-valor");
-      const reasonEl = document.getElementById("guilda-gasto-motivo");
-      const amount = Math.max(1, Math.trunc(Number(valEl?.value) || 0));
-      const reason = sanitizeSingleLine(reasonEl?.value || "Gasto na Guilda", 80) || "Gasto na Guilda";
-      if (spendGuildCoins(amount, reason) && reasonEl) {
-        reasonEl.value = "";
-      }
     });
   }
 
@@ -6010,44 +6088,61 @@ function bindEvents() {
     addAbilityBtn.addEventListener("click", handleAddNenAbility);
   }
 
-  const nenNodes = document.querySelectorAll(".nen-node[data-nen-node]");
-  nenNodes.forEach((node) => {
-    const selectFromNode = () => {
+  const hexNodes = document.querySelectorAll(".nen-node[data-nen-node]");
+  hexNodes.forEach((node) => {
+    node.addEventListener("click", () => {
       if (isInspectionReadOnlyActive()) return;
-      const catKey = node.getAttribute("data-nen-node") || "";
+      const cat = node.getAttribute("data-nen-node") || "";
       const selectEl = document.getElementById("categoria-principal-nen");
-      const label = NEN_LABELS[catKey] || "";
-      if (selectEl && label) {
-        selectEl.value = label;
-        applyNenCategoryTheme(label);
+      if (selectEl && cat) {
+        selectEl.value = cat;
+        applyNenCategoryTheme(cat);
         scheduleAutoSave();
-      }
-    };
-    node.addEventListener("click", selectFromNode);
-    node.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        selectFromNode();
       }
     });
   });
 
+  const guildSpendBtn = document.getElementById("btn-guilda-gastar");
+  if (guildSpendBtn) {
+    guildSpendBtn.addEventListener("click", () => {
+      const valEl = document.getElementById("guilda-gasto-valor");
+      const reasonEl = document.getElementById("guilda-gasto-motivo");
+      const amount = Number(valEl ? valEl.value : 0);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        setStatusBanner("Informe um valor positivo de moedas para gastar.", "warning");
+        return;
+      }
+      const reason = sanitizeSingleLine(reasonEl ? reasonEl.value : "", 80) || "Despesa da Guilda";
+      if (spendGuildCoins(amount, reason)) {
+        if (valEl) valEl.value = "";
+        if (reasonEl) reasonEl.value = "";
+      }
+    });
+  }
+
+  const autoCalcCheck = document.getElementById("auto-calc-status");
+  if (autoCalcCheck) {
+    autoCalcCheck.addEventListener("change", () => {
+      recalculateSkillsTable();
+      scheduleAutoSave();
+    });
+  }
+
   const nenSelect = document.getElementById("categoria-principal-nen");
   if (nenSelect) {
     nenSelect.addEventListener("change", (event) => {
-      if (isInspectionReadOnlyActive()) return;
-      applyNenCategoryTheme(event.target.value);
+      if (event && event.isTrusted === false) return;
+      syncNenCategoryFromSelect();
       scheduleAutoSave();
     });
   }
 
   const mainEl = document.querySelector("main.container");
   if (mainEl) {
-    const onFieldUpdate = (event) => {
+    const onFieldChange = (event) => {
       if (event && event.isTrusted === false) return;
       const target = event.target;
-      if (!target || !target.matches("input, select, textarea")) return;
-      if (target.closest("#login-firebase")) return;
+      if (!target || target.closest("#login-firebase")) return;
       if (
         target.id === "hab-nome-input" ||
         target.id === "hab-tipo-input" ||
@@ -6061,52 +6156,65 @@ function bindEvents() {
       }
 
       if (isInspectionReadOnlyActive()) {
-        setStatusBanner("Modo somente leitura ativo: alterações não são aplicadas.", "warning");
+        event.preventDefault();
         return;
       }
 
       if (target.id === "categoria-principal-nen") {
-        applyNenCategoryTheme(target.value);
+        syncNenCategoryFromSelect();
+      } else if (
+        target.id === "nv-val" ||
+        target.id === "rank-val" ||
+        target.id === "espacos-max"
+      ) {
+        syncAdminQuickInputsFromSheet();
+        renderAdminCommandFunctionsBelow();
+      }
+
+      if (target.id === "nome" && state.user && !state.offlineMode) {
+        saveCurrentFormIntoActiveSlotMemory();
       }
 
       recalculateSkillsTable();
-      syncAdminQuickInputsFromSheet();
       scheduleAutoSave();
     };
 
-    mainEl.addEventListener("input", onFieldUpdate);
-    mainEl.addEventListener("change", onFieldUpdate);
+    mainEl.addEventListener("input", onFieldChange);
+    mainEl.addEventListener("change", onFieldChange);
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      pruneExpiredNoticeInMemory();
-      renderPlayerNoticeBanner();
-      renderTopTicketHud();
-      if (state.user && !state.offlineMode) {
-        sendPresenceHeartbeat();
-        if (state.listenedNoticeUid) {
-          startNoticeRealtimeListener(state.listenedNoticeUid);
-        }
-        if (isCurrentUserAdmin()) {
-          updateAdminOnlineSectionVisibility();
-        }
+    if (document.visibilityState === "visible" && state.user && !state.offlineMode) {
+      sendPresenceHeartbeat();
+      if (isCurrentUserAdmin()) {
+        refreshAdminOnlineUsersTable();
+        refreshAdminSupportInbox();
       }
     }
   });
 }
 
+/* --------------------------------------------------------------------------
+   Inicialização
+   -------------------------------------------------------------------------- */
 document.addEventListener("DOMContentLoaded", () => {
+  writeSessionRecordToStorage(state.sessionId);
   initGlobalErrorHandlers();
   initConsoleSecurityGuard();
   hardenExternalLinks();
   captureInitialControlDefaults();
   loadSupportTicketsLocal();
   renderGuildShopCatalog();
+  parseAbilitiesFromHiddenInput();
   renderNenAbilitiesList();
   renderUserSupportTickets();
   renderTopTicketHud();
   startTicketLiveClock();
+  syncSlotDropdownUI();
+  renderSiteReleaseNotesBanner();
+  recalculateSkillsTable();
+  syncNenCategoryFromSelect();
+  setActiveSectionIndicator("dados-agente");
   updatePasswordVisibilityUI();
   updateAuthUI();
   updateScreenAccess();
