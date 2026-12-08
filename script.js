@@ -17,6 +17,8 @@
    + Comando /removertodos para limpar avisos de todos os usuários de uma vez
    + Entrega em Tempo Real (onSnapshot) sem recarregar a página + Fila Segura
    + Canal de Suporte + Tabela de Usuários Online + Chamados (Concluir / Excluir)
+   + Timer ao vivo, mensagens automáticas de status (Espera / Executando / Concluído 30m)
+     e notificação ntfy.sh ao abrir chamado
    Criador: Lucas Ramalho Gavasso Trizote
    ========================================================================== */
 
@@ -37,19 +39,18 @@ const STORAGE_KEYS = Object.freeze({
   COOKIE_CONSENT: "ordem_de_arkan_lgpd_v1",
   ADMIN_TARGET_UID: "ordem_de_arkan_admin_target_uid_v1",
   ADMIN_RECENT_UIDS: "ordem_de_arkan_admin_recent_uids_v1",
-  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v1",
+  DISMISSED_RELEASE_NOTE: "ordem_de_arkan_dismissed_release_v2",
   SUPPORT_TICKETS: "ordem_de_arkan_support_tickets_v1"
 });
 
+// Mantenha aqui APENAS os itens da atualização atual e altere `version` a cada nova publicação
 const SITE_RELEASE_NOTE = Object.freeze({
-  version: "2026-12-07-isolamento-abas-diagnostico",
+  version: "2026-12-07-hud-e-novidades-limpas",
   title: "Novidades da Atualização",
   subtitle: "Dezembro de 2026",
   items: Object.freeze([
-    "Isolamento real de sessão por guia/aba, incluindo abas duplicadas no navegador.",
-    "Diagnóstico detalhado de erros em tempo real (código Firebase, UID, rede e falhas internas).",
-    "Mensagens do administrador em tempo real sem precisar recarregar a página.",
-    "Canal de Suporte e caixa de chamados (concluir/excluir) para o administrador."
+    "Aviso de chamado e cronômetros atualizados sem piscar ou recarregar a cada segundo.",
+    "Nota de atualizações exibindo apenas os itens da versão atual, sem acumular avisos antigos."
   ])
 });
 
@@ -59,6 +60,8 @@ const ADMIN_NOTICE_FIELD_KEY = "id:admin_recado_payload";
 const MULTI_SLOTS_FIELD_KEY = "id:multi_fichas_registry";
 const PRESENCE_FIELD_KEY = "id:presenca_online_meta";
 const SUPPORT_FIELD_KEY = "id:suporte_chamados_meta";
+const NTFY_CHAMADOS_TOPIC = "arkan-chamados-9x8k2p";
+const COMPLETED_NOTICE_DURATION_MS = 30 * 60 * 1000;
 const MAX_ACCOUNT_SLOTS = 8;
 const MAX_NOTICE_HOURS = 24;
 const MAX_NOTICE_MINUTES = MAX_NOTICE_HOURS * 60;
@@ -231,6 +234,10 @@ const NUMERIC_BOUNDS = Object.freeze({
 
 const uidWriteQueues = new Map();
 
+let lastRenderedHudSignature = "";
+let lastRenderedNoticeSignature = "";
+let lastRenderedReleaseNoteSignature = "";
+
 function createDefaultAccountSlots() {
   return {
     activeSlotId: "slot-1",
@@ -317,6 +324,9 @@ const state = {
   themeRafId: null,
   saveTimer: null,
   heartbeatTimer: null,
+  ticketClockTimer: null,
+  ticketAutoNotice: null,
+  ticketAutoNoticeTimer: null,
   isSaving: false,
   isDeleting: false,
   isSubmittingSupport: false,
@@ -345,6 +355,7 @@ const state = {
   nenAbilities: [],
   lastAbilityFeedback: createSafeRecord(),
   supportTickets: [],
+  adminInboxTickets: [],
   accountSlots: createDefaultAccountSlots()
 };
 
@@ -378,6 +389,10 @@ function resetIsolatedSessionState(options = {}) {
     clearTimeout(state.noticeExpiryTimer);
     state.noticeExpiryTimer = null;
   }
+  if (state.ticketAutoNoticeTimer) {
+    clearTimeout(state.ticketAutoNoticeTimer);
+    state.ticketAutoNoticeTimer = null;
+  }
 
   clearIsolatedSessionStorage(previousSessionId);
 
@@ -405,10 +420,15 @@ function resetIsolatedSessionState(options = {}) {
   state.adminDraftJson = "";
   state.adminDiffText = "";
   state.activeNotice = null;
+  state.ticketAutoNotice = null;
   state.nenAbilities = [];
   state.lastAbilityFeedback = createSafeRecord();
   state.supportTickets = [];
+  state.adminInboxTickets = [];
   state.accountSlots = createDefaultAccountSlots();
+  lastRenderedHudSignature = "";
+  lastRenderedNoticeSignature = "";
+  lastRenderedReleaseNoteSignature = "";
 
   const errBox = document.getElementById("debug-error-box");
   const errList = document.getElementById("debug-error-list");
@@ -416,6 +436,7 @@ function resetIsolatedSessionState(options = {}) {
   if (errBox) errBox.hidden = true;
 
   renderUserSupportTickets();
+  renderTopTicketHud();
   syncSlotDropdownUI();
   resetSheetFieldsToDefault();
   renderPlayerNoticeBanner();
@@ -772,12 +793,418 @@ async function patchDocumentFieldsSafe(targetUid, mutateFieldsFn, deleteKeys = [
 }
 
 /* --------------------------------------------------------------------------
-   Canal de Suporte ao Usuário + Resumo de Diagnóstico Seguro
+   Notificação ntfy.sh + Estados, Timers e Mensagens Automáticas de Chamados
    -------------------------------------------------------------------------- */
 function normalizeTicketStatus(rawStatus) {
-  return rawStatus === "done" ? "done" : "open";
+  const s = String(rawStatus || "").trim().toLowerCase();
+  if (s === "waiting" || s === "espera" || s === "em espera") return "waiting";
+  if (s === "running" || s === "execucao" || s === "execução" || s === "executando") return "running";
+  if (s === "done" || s === "concluido" || s === "concluído") return "done";
+  return "waiting";
 }
 
+function formatTicketStatusLabel(status) {
+  const s = normalizeTicketStatus(status);
+  if (s === "waiting") return "Em espera";
+  if (s === "running") return "Executando o chamado";
+  return "Concluído";
+}
+
+function getTicketStatusAutoMessage(status) {
+  const s = normalizeTicketStatus(status);
+  if (s === "waiting") return "Seu chamado está em espera.";
+  if (s === "running") return "Seu chamado está em execução.";
+  if (s === "done") return "Seu chamado foi concluído.";
+  return "";
+}
+
+function formatDurationClock(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return hours > 0 ? `${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function computeTicketLiveDurationsMs(ticket, nowMs = Date.now()) {
+  const status = normalizeTicketStatus(ticket?.status);
+  const createdMs = Date.parse(ticket?.createdAt || "") || nowMs;
+  const waitingSinceMs = Number(ticket?.waitingSince) || createdMs;
+  const runningSinceMs = Number(ticket?.runningSince) || 0;
+  const baseRunMs = Math.max(0, Number(ticket?.accumulatedRunMs) || 0);
+  const completedAtMs = ticket?.completedAt ? (Date.parse(ticket.completedAt) || nowMs) : nowMs;
+
+  if (status === "waiting") {
+    return {
+      status,
+      waitMs: Math.max(0, nowMs - waitingSinceMs),
+      runMs: baseRunMs
+    };
+  }
+
+  if (status === "running") {
+    const activeRunSegment = runningSinceMs > 0 ? Math.max(0, nowMs - runningSinceMs) : 0;
+    return {
+      status,
+      waitMs: Math.max(0, (runningSinceMs || nowMs) - waitingSinceMs),
+      runMs: baseRunMs + activeRunSegment
+    };
+  }
+
+  const finalRunMs =
+    runningSinceMs > 0 && completedAtMs > runningSinceMs
+      ? baseRunMs + (completedAtMs - runningSinceMs)
+      : baseRunMs;
+  const finalWaitMs =
+    runningSinceMs > 0
+      ? Math.max(0, runningSinceMs - waitingSinceMs)
+      : Math.max(0, completedAtMs - waitingSinceMs);
+
+  return {
+    status: "done",
+    waitMs: finalWaitMs,
+    runMs: finalRunMs
+  };
+}
+
+function buildTransitionedTicketRecord(ticket, nextStatus, nowMs = Date.now()) {
+  const prevStatus = normalizeTicketStatus(ticket?.status);
+  const targetStatus = normalizeTicketStatus(nextStatus);
+  const createdAt = ticket?.createdAt || new Date(nowMs).toISOString();
+  const createdMs = Date.parse(createdAt) || nowMs;
+
+  let waitingSince = Number(ticket?.waitingSince) || createdMs;
+  let runningSince = Number(ticket?.runningSince) || 0;
+  let accumulatedRunMs = Math.max(0, Number(ticket?.accumulatedRunMs) || 0);
+  let completedAt = ticket?.completedAt || "";
+
+  if (prevStatus === "running" && targetStatus !== "running") {
+    if (runningSince > 0) {
+      accumulatedRunMs += Math.max(0, nowMs - runningSince);
+      runningSince = 0;
+    }
+  }
+
+  if (targetStatus === "waiting") {
+    if (!waitingSince) waitingSince = nowMs;
+    completedAt = "";
+  } else if (targetStatus === "running") {
+    if (!runningSince) runningSince = nowMs;
+    completedAt = "";
+  } else if (targetStatus === "done") {
+    completedAt = new Date(nowMs).toISOString();
+  }
+
+  return {
+    id: ticket.id,
+    subject: ticket.subject,
+    message: ticket.message,
+    mode: ticket.mode,
+    uid: ticket.uid,
+    ownerDocUid: ticket.ownerDocUid,
+    status: targetStatus,
+    createdAt,
+    waitingSince,
+    runningSince,
+    accumulatedRunMs,
+    completedAt
+  };
+}
+
+function clearTicketAutoNotice() {
+  state.ticketAutoNotice = null;
+  if (state.ticketAutoNoticeTimer) {
+    clearTimeout(state.ticketAutoNoticeTimer);
+    state.ticketAutoNoticeTimer = null;
+  }
+  renderTopTicketHud();
+}
+
+function applyTicketStatusAutoMessage(ticketOrStatus) {
+  const status = typeof ticketOrStatus === "string"
+    ? normalizeTicketStatus(ticketOrStatus)
+    : normalizeTicketStatus(ticketOrStatus?.status);
+
+  if (state.ticketAutoNoticeTimer) {
+    clearTimeout(state.ticketAutoNoticeTimer);
+    state.ticketAutoNoticeTimer = null;
+  }
+
+  if (status === "waiting" || status === "running") {
+    state.ticketAutoNotice = {
+      status,
+      text: getTicketStatusAutoMessage(status),
+      expiresAt: null
+    };
+  } else if (status === "done") {
+    const expiresAt = Date.now() + COMPLETED_NOTICE_DURATION_MS;
+    state.ticketAutoNotice = {
+      status: "done",
+      text: getTicketStatusAutoMessage("done"),
+      expiresAt
+    };
+    state.ticketAutoNoticeTimer = setTimeout(() => {
+      state.ticketAutoNoticeTimer = null;
+      if (state.ticketAutoNotice && state.ticketAutoNotice.status === "done") {
+        state.ticketAutoNotice = null;
+        renderTopTicketHud();
+      }
+    }, COMPLETED_NOTICE_DURATION_MS + 250);
+  }
+
+  renderTopTicketHud();
+}
+
+function applyNoticeBoxStyle(msgBox, status) {
+  const isWaiting = status === "waiting";
+  const isRunning = status === "running";
+  msgBox.style.cssText = [
+    "margin-top: 8px",
+    "padding: 8px 11px",
+    "border-radius: 8px",
+    "font-weight: 700",
+    isWaiting
+      ? "background: rgba(120, 68, 16, 0.6); border: 1px solid rgba(251, 191, 36, 0.65); color: #fde68a;"
+      : isRunning
+        ? "background: rgba(14, 74, 110, 0.65); border: 1px solid rgba(56, 189, 248, 0.65); color: #e0f2fe;"
+        : "background: rgba(20, 83, 65, 0.65); border: 1px solid rgba(52, 211, 153, 0.65); color: #d1fae5;"
+  ].join(";");
+}
+
+function ensureTopTicketHudElement() {
+  const dadosAgenteSec = document.getElementById("dados-agente");
+  if (!dadosAgenteSec || !dadosAgenteSec.parentNode) return null;
+
+  if (!document.getElementById("arkan-ticket-hud-styles")) {
+    const styleEl = document.createElement("style");
+    styleEl.id = "arkan-ticket-hud-styles";
+    styleEl.textContent = `
+      @keyframes arkanChamadoSlideIn {
+        0% { opacity: 0; transform: translateY(-6px); }
+        100% { opacity: 1; transform: translateY(0); }
+      }
+      @keyframes arkanChamadoGlow {
+        0%, 100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.22); }
+        50% { box-shadow: 0 0 14px 2px rgba(56, 189, 248, 0.14); }
+      }
+      @keyframes arkanChamadoPulseDot {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.4; transform: scale(0.8); }
+      }
+      .arkan-chamado-hud-anim {
+        animation: arkanChamadoGlow 2.6s ease-in-out infinite;
+      }
+      .arkan-chamado-slide-once {
+        animation: arkanChamadoSlideIn 0.24s ease-out;
+      }
+      .arkan-chamado-dot {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #38bdf8;
+        margin-right: 7px;
+        animation: arkanChamadoPulseDot 1.2s ease-in-out infinite;
+      }
+    `;
+    document.head.appendChild(styleEl);
+  }
+
+  let box = document.getElementById("top-ticket-hud-box");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "top-ticket-hud-box";
+    box.className = "arkan-chamado-hud-anim";
+    box.hidden = true;
+    box.setAttribute("role", "status");
+    box.setAttribute("aria-live", "polite");
+    box.style.cssText = [
+      "margin: 0 0 12px",
+      "padding: 12px 14px",
+      "border-radius: 10px",
+      "border: 1px solid rgba(56, 189, 248, 0.55)",
+      "background: linear-gradient(120deg, rgba(14, 27, 44, 0.97), rgba(24, 44, 68, 0.97))",
+      "color: #f0f9ff",
+      "font-size: 13px"
+    ].join(";");
+
+    const topRow = document.createElement("div");
+    topRow.id = "top-ticket-hud-timer-row";
+    topRow.hidden = true;
+    topRow.style.cssText = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;";
+
+    const titleWrap = document.createElement("div");
+    const dot = document.createElement("span");
+    dot.className = "arkan-chamado-dot";
+    const strong = document.createElement("strong");
+    strong.id = "top-ticket-hud-title";
+    titleWrap.appendChild(dot);
+    titleWrap.appendChild(strong);
+
+    const clockWrap = document.createElement("div");
+    clockWrap.id = "top-ticket-hud-clock";
+    clockWrap.style.cssText = "font-family: monospace; font-size: 12.5px; color: #bae6fd;";
+
+    topRow.appendChild(titleWrap);
+    topRow.appendChild(clockWrap);
+
+    const msgBox = document.createElement("div");
+    msgBox.id = "top-ticket-hud-notice";
+    msgBox.hidden = true;
+
+    box.appendChild(topRow);
+    box.appendChild(msgBox);
+  }
+
+  if (box.nextElementSibling !== dadosAgenteSec) {
+    dadosAgenteSec.parentNode.insertBefore(box, dadosAgenteSec);
+  }
+
+  return box;
+}
+
+function renderTopTicketHud() {
+  const box = ensureTopTicketHudElement();
+  if (!box) return;
+
+  const topRow = document.getElementById("top-ticket-hud-timer-row");
+  const titleEl = document.getElementById("top-ticket-hud-title");
+  const clockEl = document.getElementById("top-ticket-hud-clock");
+  const msgBox = document.getElementById("top-ticket-hud-notice");
+  if (!topRow || !titleEl || !clockEl || !msgBox) return;
+
+  const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
+  if (!hasSession) {
+    box.hidden = true;
+    lastRenderedHudSignature = "";
+    lastRenderedNoticeSignature = "";
+    return;
+  }
+
+  if (state.ticketAutoNotice && state.ticketAutoNotice.expiresAt && Date.now() >= state.ticketAutoNotice.expiresAt) {
+    state.ticketAutoNotice = null;
+  }
+
+  const tickets = Array.isArray(state.supportTickets) ? state.supportTickets : [];
+  const activeTicket = tickets.find((t) => normalizeTicketStatus(t?.status) !== "done") || null;
+  const notice = state.ticketAutoNotice;
+
+  if (!activeTicket && !notice) {
+    box.hidden = true;
+    topRow.hidden = true;
+    msgBox.hidden = true;
+    lastRenderedHudSignature = "";
+    lastRenderedNoticeSignature = "";
+    return;
+  }
+
+  const wasHidden = box.hidden;
+  box.hidden = false;
+
+  if (activeTicket) {
+    const { waitMs, runMs, status } = computeTicketLiveDurationsMs(activeTicket, Date.now());
+    const statusLabel = formatTicketStatusLabel(status);
+    const titleText = `Chamado [${statusLabel}]: ${activeTicket.subject}`;
+    const clockText = `⏳ Em espera: ${formatDurationClock(waitMs)} | ⚙️ Executando: ${formatDurationClock(runMs)}`;
+
+    topRow.hidden = false;
+    if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
+    if (clockEl.textContent !== clockText) clockEl.textContent = clockText;
+  } else {
+    topRow.hidden = true;
+  }
+
+  if (notice && notice.text) {
+    const minsLeft = notice.status === "done" && notice.expiresAt
+      ? Math.max(1, Math.ceil((notice.expiresAt - Date.now()) / 60000))
+      : 0;
+    const noticeText = notice.status === "done" && notice.expiresAt
+      ? `${notice.text} (some em ~${minsLeft} min)`
+      : notice.text;
+
+    const noticeSignature = `${notice.status}|${notice.text}`;
+    const statusChanged = noticeSignature !== lastRenderedNoticeSignature;
+
+    msgBox.hidden = false;
+    if (statusChanged) {
+      applyNoticeBoxStyle(msgBox, notice.status);
+      msgBox.classList.remove("arkan-chamado-slide-once");
+      void msgBox.offsetWidth;
+      msgBox.classList.add("arkan-chamado-slide-once");
+      lastRenderedNoticeSignature = noticeSignature;
+    }
+
+    if (msgBox.textContent !== noticeText) {
+      msgBox.textContent = noticeText;
+    }
+  } else {
+    msgBox.hidden = true;
+    msgBox.textContent = "";
+    lastRenderedNoticeSignature = "";
+  }
+
+  const nextHudSignature = `${activeTicket ? activeTicket.id : "none"}|${notice ? notice.status : "none"}`;
+  if (wasHidden && nextHudSignature !== lastRenderedHudSignature) {
+    box.classList.remove("arkan-chamado-hud-anim");
+    void box.offsetWidth;
+    box.classList.add("arkan-chamado-hud-anim");
+  }
+  lastRenderedHudSignature = nextHudSignature;
+}
+
+function startTicketLiveClock() {
+  if (state.ticketClockTimer) return;
+  state.ticketClockTimer = setInterval(() => {
+    renderTopTicketHud();
+    if (Array.isArray(state.supportTickets) && state.supportTickets.length > 0) {
+      renderUserSupportTickets();
+    }
+    if (isCurrentUserAdmin() && Array.isArray(state.adminInboxTickets) && state.adminInboxTickets.length > 0) {
+      renderAdminSupportInbox(state.adminInboxTickets);
+    }
+  }, 1000);
+}
+
+async function notifyTicketOpenedNtfy(ticket = {}) {
+  const topic = encodeURIComponent(NTFY_CHAMADOS_TOPIC);
+  const endpoint = `https://ntfy.sh/${topic}`;
+  const author = sanitizeSingleLine(
+    ticket.authorName || ticket.email || ticket.uid || state.user?.email || state.user?.uid || "Jogador",
+    120
+  );
+  const subject = sanitizeSingleLine(ticket.subject || "Novo chamado de suporte", 120);
+  const details = sanitizeText(ticket.message || ticket.description || "", 1500).trim();
+  const bodyText = `Autor: ${author}\nAssunto: ${subject}${details ? `\nMensagem: ${details}` : ""}`;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Title": `Novo Chamado: ${subject}`.slice(0, 120),
+        "Priority": "high",
+        "Tags": "ticket,arkan"
+      },
+      body: bodyText
+    });
+    if (!res.ok) {
+      recordTechnicalError("Notificação ntfy.sh", {
+        code: `http-${res.status}`,
+        message: `Resposta HTTP ${res.status} ao enviar notificação para ${NTFY_CHAMADOS_TOPIC}.`
+      });
+      return false;
+    }
+    return true;
+  } catch (err) {
+    recordTechnicalError("Notificação ntfy.sh", err, `Tópico: ${NTFY_CHAMADOS_TOPIC}`);
+    return false;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Canal de Suporte ao Usuário + Resumo de Diagnóstico Seguro
+   -------------------------------------------------------------------------- */
 function setSupportStatus(message, type = "info") {
   const el = document.getElementById("suporte-status");
   if (!el) return;
@@ -788,6 +1215,7 @@ function setSupportStatus(message, type = "info") {
 }
 
 function renderUserSupportTickets() {
+  renderTopTicketHud();
   const container = document.getElementById("suporte-meus-chamados");
   if (!container) return;
 
@@ -805,15 +1233,19 @@ function renderUserSupportTickets() {
     return;
   }
 
+  const nowMs = Date.now();
   myTickets.forEach((t) => {
+    const status = normalizeTicketStatus(t.status);
+    const { waitMs, runMs } = computeTicketLiveDurationsMs(t, nowMs);
+
     const row = document.createElement("div");
     row.className = "guilda-loja-item";
 
     const info = document.createElement("div");
     const badge = document.createElement("span");
-    const isDone = t.status === "done";
+    const isDone = status === "done";
     badge.className = `chamado-status-badge ${isDone ? "chamado-status-done" : "chamado-status-open"}`;
-    badge.textContent = isDone ? "Concluído" : "Em aberto";
+    badge.textContent = formatTicketStatusLabel(status);
 
     const title = document.createElement("strong");
     title.textContent = t.subject || "Suporte";
@@ -822,10 +1254,17 @@ function renderUserSupportTickets() {
     const msg = document.createElement("span");
     msg.textContent = t.message || "";
 
+    const br2 = document.createElement("br");
+    const timerInfo = document.createElement("small");
+    timerInfo.style.color = "#9ec5e8";
+    timerInfo.textContent = `⏳ Espera: ${formatDurationClock(waitMs)} · ⚙️ Executando: ${formatDurationClock(runMs)}`;
+
     info.appendChild(badge);
     info.appendChild(title);
     info.appendChild(br);
     info.appendChild(msg);
+    info.appendChild(br2);
+    info.appendChild(timerInfo);
     row.appendChild(info);
     container.appendChild(row);
   });
@@ -894,6 +1333,9 @@ function loadSupportTicketsLocal() {
         uid: sanitizeSingleLine(String(item?.uid || "offline"), 128),
         status: normalizeTicketStatus(item?.status),
         createdAt: sanitizeSingleLine(String(item?.createdAt || ""), 40),
+        waitingSince: Number(item?.waitingSince) || 0,
+        runningSince: Number(item?.runningSince) || 0,
+        accumulatedRunMs: Math.max(0, Number(item?.accumulatedRunMs) || 0),
         completedAt: sanitizeSingleLine(String(item?.completedAt || ""), 40)
       }));
     }
@@ -933,14 +1375,20 @@ async function handleSupportFormSubmit(event) {
   if (submitBtn) submitBtn.disabled = true;
 
   try {
+    clearTicketAutoNotice();
+
+    const isoNow = new Date(nowMs).toISOString();
     const ticket = {
       id: `sup-${nowMs}-${Math.floor(Math.random() * 100000)}`,
       subject,
       message,
       mode: state.user ? "online" : "offline",
       uid: currentUid,
-      status: "open",
-      createdAt: new Date(nowMs).toISOString(),
+      status: "waiting",
+      createdAt: isoNow,
+      waitingSince: nowMs,
+      runningSince: 0,
+      accumulatedRunMs: 0,
       completedAt: ""
     };
 
@@ -953,6 +1401,12 @@ async function handleSupportFormSubmit(event) {
     state.supportTickets = Array.from(byId.values()).slice(0, 15);
     persistSupportTicketsLocal();
     renderUserSupportTickets();
+
+    notifyTicketOpenedNtfy({
+      ...ticket,
+      authorName: sanitizeSingleLine(document.getElementById("nome")?.value || "", 60),
+      email: state.user?.email || ""
+    });
 
     if (state.user && !state.offlineMode && state.firebaseReady && state.db && state.firebaseModules) {
       try {
@@ -972,8 +1426,8 @@ async function handleSupportFormSubmit(event) {
 
     const msgEl = document.getElementById("suporte-mensagem");
     if (msgEl) msgEl.value = "";
-    setSupportStatus("Solicitação de suporte registrada! Você também pode copiar o diagnóstico abaixo.", "success");
-    setStatusBanner("Mensagem enviada para o registro de suporte.", "success");
+    setSupportStatus("Chamado aberto e notificação enviada! Acompanhe o timer no topo da ficha.", "success");
+    setStatusBanner("Novo chamado aberto e notificação enviada ao canal.", "success");
   } finally {
     state.isSubmittingSupport = false;
     if (submitBtn) submitBtn.disabled = false;
@@ -1061,7 +1515,7 @@ async function sendPresenceHeartbeat() {
       nextFields[PRESENCE_FIELD_KEY] = presenceStr;
     });
   } catch {
-    // Heartbeat silencioso para não poluir caso usuário ainda não tenha criado documento
+    // Heartbeat silencioso
   }
 }
 
@@ -1195,7 +1649,7 @@ async function refreshAdminOnlineUsersTable() {
 }
 
 /* --------------------------------------------------------------------------
-   Chamados de Suporte Recebidos (Concluir / Excluir - Administrador)
+   Chamados de Suporte Recebidos (Em espera / Executando / Concluir / Excluir)
    -------------------------------------------------------------------------- */
 function parseSupportTicketsFromFields(fieldsObj, fallbackUid = "") {
   if (!fieldsObj || typeof fieldsObj !== "object") return [];
@@ -1209,27 +1663,35 @@ function parseSupportTicketsFromFields(fieldsObj, fallbackUid = "") {
     return parsed
       .slice(0, 15)
       .filter((item) => item && typeof item === "object")
-      .map((item, idx) => ({
-        id: sanitizeSingleLine(String(item.id || `sup-${fallbackUid}-${idx}`), 64),
-        subject: sanitizeSingleLine(String(item.subject || "Geral"), 80) || "Geral",
-        message: sanitizeText(String(item.message || ""), 1500).trim(),
-        uid: sanitizeTargetUid(String(item.uid || fallbackUid)) || fallbackUid || "N/A",
-        ownerDocUid: sanitizeTargetUid(fallbackUid) || sanitizeTargetUid(String(item.uid || "")),
-        mode: sanitizeSingleLine(String(item.mode || "online"), 20),
-        status: normalizeTicketStatus(item.status),
-        createdAt: sanitizeSingleLine(String(item.createdAt || ""), 40),
-        completedAt: sanitizeSingleLine(String(item.completedAt || ""), 40)
-      }))
+      .map((item, idx) => {
+        const createdAt = sanitizeSingleLine(String(item.createdAt || ""), 40);
+        const createdMs = Date.parse(createdAt) || Date.now();
+        return {
+          id: sanitizeSingleLine(String(item.id || `sup-${fallbackUid}-${idx}`), 64),
+          subject: sanitizeSingleLine(String(item.subject || "Geral"), 80) || "Geral",
+          message: sanitizeText(String(item.message || ""), 1500).trim(),
+          uid: sanitizeTargetUid(String(item.uid || fallbackUid)) || fallbackUid || "N/A",
+          ownerDocUid: sanitizeTargetUid(fallbackUid) || sanitizeTargetUid(String(item.uid || "")),
+          mode: sanitizeSingleLine(String(item.mode || "online"), 20),
+          status: normalizeTicketStatus(item.status),
+          createdAt,
+          waitingSince: Number(item.waitingSince) || createdMs,
+          runningSince: Number(item.runningSince) || 0,
+          accumulatedRunMs: Math.max(0, Number(item.accumulatedRunMs) || 0),
+          completedAt: sanitizeSingleLine(String(item.completedAt || ""), 40)
+        };
+      })
       .filter((t) => Boolean(t.message));
   } catch {
     return [];
   }
 }
 
-async function handleAdminToggleSupportTicketStatus(ticket) {
+async function handleAdminSetTicketStatus(ticket, nextStatus) {
   if (!isCurrentUserAdmin() || !ticket) return;
   const targetDocUid = sanitizeTargetUid(ticket.ownerDocUid || ticket.uid);
-  const nextStatus = ticket.status === "done" ? "open" : "done";
+  const normalizedNext = normalizeTicketStatus(nextStatus);
+  const nowMs = Date.now();
 
   if (!targetDocUid || !state.firebaseReady || !state.db || !state.firebaseModules) {
     setStatusBanner("Não foi possível localizar o documento deste chamado no Firestore.", "warning");
@@ -1237,6 +1699,7 @@ async function handleAdminToggleSupportTicketStatus(ticket) {
   }
 
   try {
+    let transitionedItem = null;
     await patchDocumentFieldsSafe(targetDocUid, (nextFields) => {
       const currentList = parseSupportTicketsFromFields(nextFields, targetDocUid);
       const updatedList = currentList.map((item) => {
@@ -1246,27 +1709,10 @@ async function handleAdminToggleSupportTicketStatus(ticket) {
           item.createdAt === ticket.createdAt &&
           item.message === ticket.message;
         if (sameId || sameFallback) {
-          return {
-            id: item.id,
-            subject: item.subject,
-            message: item.message,
-            uid: item.uid,
-            mode: item.mode,
-            status: nextStatus,
-            createdAt: item.createdAt,
-            completedAt: nextStatus === "done" ? new Date().toISOString() : ""
-          };
+          transitionedItem = buildTransitionedTicketRecord(item, normalizedNext, nowMs);
+          return transitionedItem;
         }
-        return {
-          id: item.id,
-          subject: item.subject,
-          message: item.message,
-          uid: item.uid,
-          mode: item.mode,
-          status: item.status,
-          createdAt: item.createdAt,
-          completedAt: item.completedAt || ""
-        };
+        return item;
       });
 
       if (updatedList.length > 0) {
@@ -1276,34 +1722,25 @@ async function handleAdminToggleSupportTicketStatus(ticket) {
       }
     });
 
-    if (targetDocUid === state.user?.uid) {
+    if (targetDocUid === state.user?.uid && transitionedItem) {
       state.supportTickets = state.supportTickets.map((item) =>
-        item.id === ticket.id
-          ? {
-              ...item,
-              status: nextStatus,
-              completedAt: nextStatus === "done" ? new Date().toISOString() : ""
-            }
-          : item
+        item.id === ticket.id ? transitionedItem : item
       );
       persistSupportTicketsLocal();
+      applyTicketStatusAutoMessage(transitionedItem);
       renderUserSupportTickets();
     }
 
     appendAdminLog(
-      nextStatus === "done"
-        ? `Chamado marcado como concluído (UID ${targetDocUid})`
-        : `Chamado reaberto (UID ${targetDocUid})`
+      `Chamado alterado para "${formatTicketStatusLabel(normalizedNext)}" (UID ${targetDocUid})`
     );
     setStatusBanner(
-      nextStatus === "done"
-        ? "Chamado marcado como concluído."
-        : "Chamado reaberto para em aberto.",
+      `Chamado atualizado para "${formatTicketStatusLabel(normalizedNext)}".`,
       "success"
     );
     await refreshAdminSupportInbox();
   } catch (err) {
-    const msg = recordTechnicalError("Atualizar Chamado Suporte", err);
+    const msg = recordTechnicalError("Atualizar Status Chamado", err);
     setStatusBanner(msg, "error");
   }
 }
@@ -1320,21 +1757,10 @@ async function handleAdminDeleteSupportTicket(ticket) {
   try {
     await patchDocumentFieldsSafe(targetDocUid, (nextFields) => {
       const currentList = parseSupportTicketsFromFields(nextFields, targetDocUid);
-      const filteredList = currentList
-        .filter((item) => {
-          if (ticket.id) return item.id !== ticket.id;
-          return !(item.createdAt === ticket.createdAt && item.message === ticket.message);
-        })
-        .map((item) => ({
-          id: item.id,
-          subject: item.subject,
-          message: item.message,
-          uid: item.uid,
-          mode: item.mode,
-          status: item.status,
-          createdAt: item.createdAt,
-          completedAt: item.completedAt || ""
-        }));
+      const filteredList = currentList.filter((item) => {
+        if (ticket.id) return item.id !== ticket.id;
+        return !(item.createdAt === ticket.createdAt && item.message === ticket.message);
+      });
 
       if (filteredList.length > 0) {
         nextFields[SUPPORT_FIELD_KEY] = JSON.stringify(filteredList.slice(0, 10));
@@ -1424,12 +1850,16 @@ function renderAdminSupportInbox(tickets) {
     return;
   }
 
-  const openCount = tickets.filter((t) => t.status !== "done").length;
+  const nowMs = Date.now();
+  const openCount = tickets.filter((t) => normalizeTicketStatus(t.status) !== "done").length;
   const doneCount = tickets.length - openCount;
-  summary.textContent = `${tickets.length} chamado(s) · ${openCount} em aberto · ${doneCount} concluído(s).`;
+  summary.textContent = `${tickets.length} chamado(s) · ${openCount} ativo(s) · ${doneCount} concluído(s).`;
 
   tickets.forEach((t) => {
-    const isDone = t.status === "done";
+    const status = normalizeTicketStatus(t.status);
+    const isDone = status === "done";
+    const { waitMs, runMs } = computeTicketLiveDurationsMs(t, nowMs);
+
     const row = document.createElement("div");
     row.className = "guilda-loja-item";
     row.style.cssText = isDone
@@ -1449,10 +1879,12 @@ function renderAdminSupportInbox(tickets) {
       : "";
 
     const statusBadge = document.createElement("span");
-    statusBadge.textContent = isDone ? "CONCLUÍDO" : "EM ABERTO";
+    statusBadge.textContent = formatTicketStatusLabel(status).toUpperCase();
     statusBadge.style.cssText = isDone
       ? "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #143d32; color: #8ef5cf; border: 1px solid #2e8b70;"
-      : "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #3d2f12; color: #ffe082; border: 1px solid #b5892a;";
+      : status === "running"
+        ? "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #0c4a6e; color: #7dd3fc; border: 1px solid #38bdf8;"
+        : "display: inline-block; margin-right: 6px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; background: #3d2f12; color: #ffe082; border: 1px solid #b5892a;";
 
     const strongTitle = document.createElement("strong");
     strongTitle.textContent = `[${t.subject}] UID: ${t.uid}${dateLabel ? ` · ${dateLabel}` : ""}`;
@@ -1465,14 +1897,39 @@ function renderAdminSupportInbox(tickets) {
       ? "color: #9fb0be; text-decoration: line-through; word-break: break-word;"
       : "color: #d8e2eb; word-break: break-word;";
 
+    const br2 = document.createElement("br");
+    const timerSpan = document.createElement("small");
+    timerSpan.style.cssText = "font-family: monospace; color: #9ec5e8;";
+    timerSpan.textContent = `⏳ Espera: ${formatDurationClock(waitMs)} · ⚙️ Executando: ${formatDurationClock(runMs)}`;
+
     info.appendChild(statusBadge);
     info.appendChild(strongTitle);
     info.appendChild(br);
     info.appendChild(msgSpan);
+    info.appendChild(br2);
+    info.appendChild(timerSpan);
 
     const actions = document.createElement("div");
     actions.className = "auth-acoes";
     actions.style.cssText = "margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px;";
+
+    const waitBtn = document.createElement("button");
+    waitBtn.type = "button";
+    waitBtn.className = "btn-arkan btn-mini";
+    waitBtn.textContent = "Em espera";
+    waitBtn.disabled = status === "waiting";
+    waitBtn.style.cssText = "background: #7c4d0e; color: #fff3c4; border: 1px solid #d69e2e; font-weight: 700;";
+    waitBtn.addEventListener("click", () => handleAdminSetTicketStatus(t, "waiting"));
+    actions.appendChild(waitBtn);
+
+    const runBtn = document.createElement("button");
+    runBtn.type = "button";
+    runBtn.className = "btn-arkan btn-mini";
+    runBtn.textContent = "Executando o chamado";
+    runBtn.disabled = status === "running";
+    runBtn.style.cssText = "background: #0c4a6e; color: #e0f2fe; border: 1px solid #38bdf8; font-weight: 700;";
+    runBtn.addEventListener("click", () => handleAdminSetTicketStatus(t, "running"));
+    actions.appendChild(runBtn);
 
     const doneBtn = document.createElement("button");
     doneBtn.type = "button";
@@ -1481,7 +1938,9 @@ function renderAdminSupportInbox(tickets) {
     doneBtn.style.cssText = isDone
       ? "background: #274c77; color: #ffffff; border: 1px solid #4c7fb8; font-weight: 700;"
       : "background: #1b6b52; color: #ffffff; border: 1px solid #35a884; font-weight: 700;";
-    doneBtn.addEventListener("click", () => handleAdminToggleSupportTicketStatus(t));
+    doneBtn.addEventListener("click", () =>
+      handleAdminSetTicketStatus(t, isDone ? "waiting" : "done")
+    );
     actions.appendChild(doneBtn);
 
     if (sanitizeTargetUid(t.uid)) {
@@ -1532,11 +1991,12 @@ async function refreshAdminSupportInbox() {
     const allTickets = Array.from(uniqueById.values());
     allTickets.sort((a, b) => {
       if (a.status !== b.status) {
-        return a.status === "open" ? -1 : 1;
+        return a.status === "done" ? 1 : -1;
       }
       return String(b.createdAt).localeCompare(String(a.createdAt));
     });
-    renderAdminSupportInbox(allTickets.slice(0, 40));
+    state.adminInboxTickets = allTickets.slice(0, 40);
+    renderAdminSupportInbox(state.adminInboxTickets);
   } catch (err) {
     const msg = recordTechnicalError("Buscar Chamados (Admin)", err);
     if (summary) {
@@ -1551,8 +2011,14 @@ function updateAdminOnlineSectionVisibility() {
   const supportSec = document.getElementById("admin-support-inbox-section");
 
   const show = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
-  if (section) section.hidden = !show;
-  if (supportSec) supportSec.hidden = !show;
+  if (section) {
+    section.hidden = !show;
+    section.style.display = show ? "" : "none";
+  }
+  if (supportSec) {
+    supportSec.hidden = !show;
+    supportSec.style.display = show ? "" : "none";
+  }
 
   if (show) {
     refreshAdminOnlineUsersTable();
@@ -1563,94 +2029,127 @@ function updateAdminOnlineSectionVisibility() {
 /* --------------------------------------------------------------------------
    Nota de Atualizações do Site (Para todos, incluindo Admin, dispensável)
    -------------------------------------------------------------------------- */
-function isCurrentReleaseNoteDismissed() {
+function readDismissedReleaseVersion() {
   try {
-    const savedVer = sessionStorage.getItem(getSessionScopedKey(STORAGE_KEYS.DISMISSED_RELEASE_NOTE)) || "";
-    return savedVer === SITE_RELEASE_NOTE.version;
+    return localStorage.getItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE) || "";
   } catch {
-    return false;
+    return "";
   }
 }
 
-function dismissCurrentReleaseNote() {
+function writeDismissedReleaseVersion(version) {
   try {
-    sessionStorage.setItem(getSessionScopedKey(STORAGE_KEYS.DISMISSED_RELEASE_NOTE), SITE_RELEASE_NOTE.version);
+    localStorage.setItem(STORAGE_KEYS.DISMISSED_RELEASE_NOTE, version);
   } catch {
-    // Ignora falha de armazenamento
+    // Ignora caso o storage esteja bloqueado
   }
+}
+
+function isCurrentReleaseNoteDismissed() {
+  return readDismissedReleaseVersion() === SITE_RELEASE_NOTE.version;
+}
+
+function dismissCurrentReleaseNote() {
+  writeDismissedReleaseVersion(SITE_RELEASE_NOTE.version);
   renderSiteReleaseNotesBanner();
 }
 
 function ensureSiteReleaseNotesBannerElement() {
-  if (document.getElementById("site-release-notes-banner")) return;
-  const appFicha = document.getElementById("app-ficha");
-  const mainEl = document.querySelector("main.container");
-  const anchorParent = mainEl && mainEl.parentNode ? mainEl.parentNode : appFicha;
-  if (!anchorParent) return;
+  let banner = document.getElementById("site-release-notes-banner");
+  if (!banner) {
+    const appFicha = document.getElementById("app-ficha");
+    const mainEl = document.querySelector("main.container");
+    const anchorParent = mainEl && mainEl.parentNode ? mainEl.parentNode : appFicha;
+    if (!anchorParent) return null;
 
-  const banner = document.createElement("aside");
-  banner.id = "site-release-notes-banner";
-  banner.className = "site-release-notes-banner";
-  banner.hidden = true;
-  banner.setAttribute("role", "region");
-  banner.setAttribute("aria-label", "Nota de atualizações do site");
+    banner = document.createElement("aside");
+    banner.id = "site-release-notes-banner";
+    banner.className = "site-release-notes-banner";
+    banner.hidden = true;
+    banner.setAttribute("role", "region");
+    banner.setAttribute("aria-label", "Nota de atualizações do site");
 
-  if (mainEl && mainEl.parentNode === anchorParent) {
-    anchorParent.insertBefore(banner, mainEl);
-  } else {
-    anchorParent.appendChild(banner);
+    if (mainEl && mainEl.parentNode === anchorParent) {
+      anchorParent.insertBefore(banner, mainEl);
+    } else {
+      anchorParent.appendChild(banner);
+    }
   }
+
+  if (!document.getElementById("site-release-notes-lista")) {
+    banner.innerHTML = "";
+
+    const topRow = document.createElement("div");
+    topRow.className = "site-release-notes-top";
+
+    const titleEl = document.createElement("strong");
+    titleEl.id = "site-release-notes-title";
+    titleEl.className = "site-release-notes-titulo";
+
+    const metaEl = document.createElement("span");
+    metaEl.id = "site-release-notes-date";
+    metaEl.className = "site-release-notes-meta";
+
+    topRow.appendChild(titleEl);
+    topRow.appendChild(metaEl);
+
+    const ul = document.createElement("ul");
+    ul.id = "site-release-notes-lista";
+    ul.className = "site-release-notes-lista";
+
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "site-release-notes-acoes";
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn-arkan btn-azul btn-mini";
+    dismissBtn.textContent = "Dispensar aviso";
+    dismissBtn.addEventListener("click", dismissCurrentReleaseNote);
+
+    actionsRow.appendChild(dismissBtn);
+
+    banner.appendChild(topRow);
+    banner.appendChild(ul);
+    banner.appendChild(actionsRow);
+  }
+
+  return banner;
 }
 
 function renderSiteReleaseNotesBanner() {
-  ensureSiteReleaseNotesBannerElement();
-  const banner = document.getElementById("site-release-notes-banner");
+  const banner = ensureSiteReleaseNotesBannerElement();
   if (!banner) return;
+
+  const titleEl = document.getElementById("site-release-notes-title");
+  const dateEl = document.getElementById("site-release-notes-date");
+  const listEl = document.getElementById("site-release-notes-lista");
+  if (!listEl) return;
 
   const hasSession = Boolean(state.user) || Boolean(state.offlineMode);
   if (!hasSession || isCurrentReleaseNoteDismissed()) {
     banner.hidden = true;
+    lastRenderedReleaseNoteSignature = "";
     return;
   }
 
-  banner.innerHTML = "";
+  const items = Array.isArray(SITE_RELEASE_NOTE.items) ? SITE_RELEASE_NOTE.items : [];
+  const signature = `${SITE_RELEASE_NOTE.version}|${SITE_RELEASE_NOTE.title || ""}|${SITE_RELEASE_NOTE.subtitle || ""}|${items.join("||")}`;
 
-  const topRow = document.createElement("div");
-  topRow.className = "site-release-notes-top";
+  if (signature !== lastRenderedReleaseNoteSignature) {
+    if (titleEl) renderSafeText(titleEl, SITE_RELEASE_NOTE.title || "Novidades da Atualização", 120);
+    if (dateEl) renderSafeText(dateEl, SITE_RELEASE_NOTE.subtitle || "", 80);
 
-  const titleEl = document.createElement("strong");
-  titleEl.className = "site-release-notes-titulo";
-  titleEl.textContent = SITE_RELEASE_NOTE.title;
+    listEl.innerHTML = "";
+    const fragment = document.createDocumentFragment();
+    items.forEach((txt) => {
+      const li = document.createElement("li");
+      renderSafeText(li, txt, 240);
+      fragment.appendChild(li);
+    });
+    listEl.appendChild(fragment);
+    lastRenderedReleaseNoteSignature = signature;
+  }
 
-  const metaEl = document.createElement("span");
-  metaEl.className = "site-release-notes-meta";
-  metaEl.textContent = SITE_RELEASE_NOTE.subtitle;
-
-  topRow.appendChild(titleEl);
-  topRow.appendChild(metaEl);
-
-  const ul = document.createElement("ul");
-  ul.className = "site-release-notes-lista";
-  SITE_RELEASE_NOTE.items.forEach((txt) => {
-    const li = document.createElement("li");
-    li.textContent = txt;
-    ul.appendChild(li);
-  });
-
-  const actionsRow = document.createElement("div");
-  actionsRow.className = "site-release-notes-acoes";
-
-  const dismissBtn = document.createElement("button");
-  dismissBtn.type = "button";
-  dismissBtn.className = "btn-arkan btn-azul btn-mini";
-  dismissBtn.textContent = "Dispensar aviso";
-  dismissBtn.addEventListener("click", dismissCurrentReleaseNote);
-
-  actionsRow.appendChild(dismissBtn);
-
-  banner.appendChild(topRow);
-  banner.appendChild(ul);
-  banner.appendChild(actionsRow);
   banner.hidden = false;
 }
 
@@ -2437,7 +2936,9 @@ function startNoticeRealtimeListener(targetUid) {
     docRef,
     (snap) => {
       if (!state.user || state.offlineMode) return;
-      const nextNotice = snap.exists() ? parseActiveNoticeFromFields(snap.data()?.fields) : null;
+      const fields = snap.exists() ? snap.data()?.fields : null;
+
+      const nextNotice = parseActiveNoticeFromFields(fields);
       const changed = !isSameNoticeState(state.activeNotice, nextNotice);
 
       if (changed) {
@@ -2457,6 +2958,20 @@ function startNoticeRealtimeListener(targetUid) {
         } else if (!nextNotice && !hadNoNoticeBefore) {
           setStatusBanner("O recado ativo foi encerrado ou removido.", "info");
         }
+      }
+
+      if (cleanUid === state.user.uid) {
+        const syncedTickets = parseSupportTicketsFromFields(fields, cleanUid);
+        const prevById = new Map((state.supportTickets || []).map((item) => [item.id, item]));
+        syncedTickets.forEach((nextT) => {
+          const prevT = prevById.get(nextT.id);
+          if (prevT && normalizeTicketStatus(prevT.status) !== normalizeTicketStatus(nextT.status)) {
+            applyTicketStatusAutoMessage(nextT);
+          }
+        });
+        state.supportTickets = syncedTickets;
+        persistSupportTicketsLocal();
+        renderUserSupportTickets();
       }
     },
     (err) => {
@@ -3282,7 +3797,6 @@ function renderAdminCommandFunctionsBelow() {
 }
 
 function updateAdminBarUI() {
-  ensureAdminBarElement();
   const bar = document.getElementById("admin-uid-bar");
 
   if (!isCurrentUserAdmin()) {
@@ -3291,13 +3805,21 @@ function updateAdminBarUI() {
     state.adminAllCommandsActive = false;
     applySheetReadOnlyState();
     updateAdminOnlineSectionVisibility();
-    if (bar) bar.hidden = true;
+    if (bar) {
+      bar.hidden = true;
+      bar.style.display = "none";
+    }
     return;
   }
 
+  ensureAdminBarElement();
+  const activeBar = document.getElementById("admin-uid-bar");
   const activeBadge = document.getElementById("admin-target-status");
 
-  if (bar) bar.hidden = false;
+  if (activeBar) {
+    activeBar.hidden = false;
+    activeBar.style.display = "flex";
+  }
   if (activeBadge) {
     const modeLabel = state.adminReadOnly ? " · SOMENTE LEITURA" : " · Edição ativa";
     if (state.adminTargetUid && state.adminTargetUid !== state.user.uid) {
@@ -3989,6 +4511,7 @@ function getSkillGradeBonus(selectEl) {
     24
   )
     .normalize("NFD")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
 
@@ -4183,6 +4706,8 @@ function setActiveSectionIndicator(sectionId) {
       link.removeAttribute("aria-current");
     }
   });
+
+  renderTopTicketHud();
 }
 
 function resolveCurrentSectionByViewport() {
@@ -4261,6 +4786,7 @@ function updateScreenAccess() {
   updateAdminBarUI();
   renderPlayerNoticeBanner();
   renderUserSupportTickets();
+  renderTopTicketHud();
 
   if (hasSession) {
     setActiveSectionIndicator(state.activeSectionId || "dados-agente");
@@ -5534,46 +6060,26 @@ function bindEvents() {
     newSlotBtn.addEventListener("click", handleCreateNewAccountSlot);
   }
 
-  const delSlotBtn = document.getElementById("btn-excluir-slot-ficha");
+  const delSlotBtn = document.getElementById("btn-remover-slot-ficha");
   if (delSlotBtn) {
     delSlotBtn.addEventListener("click", handleDeleteCurrentAccountSlot);
   }
 
-  const exportJsonBtn = document.getElementById("btn-exportar-json-usuario");
+  const exportJsonBtn = document.getElementById("btn-exportar-json");
   if (exportJsonBtn) {
     exportJsonBtn.addEventListener("click", handleUserExportJson);
   }
 
-  const importJsonBtn = document.getElementById("btn-importar-json-usuario");
-  const importJsonInput = document.getElementById("input-arquivo-json-usuario");
-  if (importJsonBtn && importJsonInput) {
-    importJsonBtn.addEventListener("click", () => {
-      if (isInspectionReadOnlyActive()) {
-        setStatusBanner("Desative 'Somente leitura' antes de importar um JSON.", "warning");
-        return;
-      }
-      importJsonInput.click();
-    });
+  const importJsonInput = document.getElementById("input-importar-json");
+  if (importJsonInput) {
     importJsonInput.addEventListener("change", handleUserImportJsonFile);
   }
 
-  const printPdfBtn = document.getElementById("btn-imprimir-ficha-pdf");
+  const printPdfBtn = document.getElementById("btn-imprimir-ficha");
   if (printPdfBtn) {
     printPdfBtn.addEventListener("click", () => {
+      recalculateSkillsTable();
       window.print();
-    });
-  }
-
-  const spendCoinsBtn = document.getElementById("btn-guilda-gastar-moedas");
-  if (spendCoinsBtn) {
-    spendCoinsBtn.addEventListener("click", () => {
-      const valEl = document.getElementById("guilda-gasto-valor");
-      const reasonEl = document.getElementById("guilda-gasto-motivo");
-      const amount = Math.max(1, Math.trunc(Number(valEl?.value) || 0));
-      const reason = sanitizeSingleLine(reasonEl?.value || "Gasto na Guilda", 80) || "Gasto na Guilda";
-      if (spendGuildCoins(amount, reason) && reasonEl) {
-        reasonEl.value = "";
-      }
     });
   }
 
@@ -5582,78 +6088,108 @@ function bindEvents() {
     addAbilityBtn.addEventListener("click", handleAddNenAbility);
   }
 
-  const nenNodes = document.querySelectorAll(".nen-node[data-nen-node]");
-  nenNodes.forEach((node) => {
-    const selectFromNode = () => {
+  const hexNodes = document.querySelectorAll(".nen-node[data-nen-node]");
+  hexNodes.forEach((node) => {
+    node.addEventListener("click", () => {
       if (isInspectionReadOnlyActive()) return;
-      const catKey = node.getAttribute("data-nen-node") || "";
+      const cat = node.getAttribute("data-nen-node") || "";
       const selectEl = document.getElementById("categoria-principal-nen");
-      const label = NEN_LABELS[catKey] || "";
-      if (selectEl && label) {
-        selectEl.value = label;
-        applyNenCategoryTheme(label);
+      if (selectEl && cat) {
+        selectEl.value = cat;
+        applyNenCategoryTheme(cat);
         scheduleAutoSave();
-      }
-    };
-    node.addEventListener("click", selectFromNode);
-    node.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        selectFromNode();
       }
     });
   });
 
+  const guildSpendBtn = document.getElementById("btn-guilda-gastar");
+  if (guildSpendBtn) {
+    guildSpendBtn.addEventListener("click", () => {
+      const valEl = document.getElementById("guilda-gasto-valor");
+      const reasonEl = document.getElementById("guilda-gasto-motivo");
+      const amount = Number(valEl ? valEl.value : 0);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        setStatusBanner("Informe um valor positivo de moedas para gastar.", "warning");
+        return;
+      }
+      const reason = sanitizeSingleLine(reasonEl ? reasonEl.value : "", 80) || "Despesa da Guilda";
+      if (spendGuildCoins(amount, reason)) {
+        if (valEl) valEl.value = "";
+        if (reasonEl) reasonEl.value = "";
+      }
+    });
+  }
+
+  const autoCalcCheck = document.getElementById("auto-calc-status");
+  if (autoCalcCheck) {
+    autoCalcCheck.addEventListener("change", () => {
+      recalculateSkillsTable();
+      scheduleAutoSave();
+    });
+  }
+
   const nenSelect = document.getElementById("categoria-principal-nen");
   if (nenSelect) {
     nenSelect.addEventListener("change", (event) => {
-      if (isInspectionReadOnlyActive()) return;
-      applyNenCategoryTheme(event.target.value);
+      if (event && event.isTrusted === false) return;
+      syncNenCategoryFromSelect();
       scheduleAutoSave();
     });
   }
 
   const mainEl = document.querySelector("main.container");
   if (mainEl) {
-    const onFormMutate = (event) => {
+    const onFieldChange = (event) => {
+      if (event && event.isTrusted === false) return;
       const target = event.target;
       if (!target || target.closest("#login-firebase")) return;
-      if (isInspectionReadOnlyActive()) return;
+      if (
+        target.id === "hab-nome-input" ||
+        target.id === "hab-tipo-input" ||
+        target.id === "hab-custo-input" ||
+        target.id === "hab-desc-input" ||
+        target.id === "guilda-gasto-valor" ||
+        target.id === "guilda-gasto-motivo" ||
+        target.id === "suporte-mensagem"
+      ) {
+        return;
+      }
+
+      if (isInspectionReadOnlyActive()) {
+        event.preventDefault();
+        return;
+      }
 
       if (target.id === "categoria-principal-nen") {
-        applyNenCategoryTheme(target.value);
+        syncNenCategoryFromSelect();
       } else if (
-        target.id === "auto-calc-status" ||
-        target.id === "somar-intelecto" ||
-        target.id === "espacos-atual" ||
-        target.id === "espacos-max" ||
         target.id === "nv-val" ||
         target.id === "rank-val" ||
-        target.id === "def-total-outros" ||
-        target.id === "def-esquiva-outros" ||
-        target.closest("#tabela-pericias") ||
-        (target.id && target.id.startsWith("attr-"))
+        target.id === "espacos-max"
       ) {
-        recalculateSkillsTable();
-      }
-
-      if (isCurrentUserAdmin()) {
         syncAdminQuickInputsFromSheet();
-        if (state.adminActiveCommand === "/diff") {
-          handleAdminShowDiff();
-        }
+        renderAdminCommandFunctionsBelow();
       }
 
+      if (target.id === "nome" && state.user && !state.offlineMode) {
+        saveCurrentFormIntoActiveSlotMemory();
+      }
+
+      recalculateSkillsTable();
       scheduleAutoSave();
     };
 
-    mainEl.addEventListener("input", onFormMutate);
-    mainEl.addEventListener("change", onFormMutate);
+    mainEl.addEventListener("input", onFieldChange);
+    mainEl.addEventListener("change", onFieldChange);
   }
 
-  window.addEventListener("beforeunload", () => {
-    if (state.user && !state.offlineMode) {
-      saveLocalData(collectSheetData());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.user && !state.offlineMode) {
+      sendPresenceHeartbeat();
+      if (isCurrentUserAdmin()) {
+        refreshAdminOnlineUsersTable();
+        refreshAdminSupportInbox();
+      }
     }
   });
 }
@@ -5662,25 +6198,26 @@ function bindEvents() {
    Inicialização
    -------------------------------------------------------------------------- */
 document.addEventListener("DOMContentLoaded", () => {
-  initConsoleSecurityGuard();
+  writeSessionRecordToStorage(state.sessionId);
   initGlobalErrorHandlers();
+  initConsoleSecurityGuard();
   hardenExternalLinks();
-  ensureErrorDiagnosticBox();
-  ensureSiteReleaseNotesBannerElement();
-  ensurePlayerNoticeBannerElement();
-  ensureAdminBarElement();
-  ensureAdminSupportInboxElement();
   captureInitialControlDefaults();
   loadSupportTicketsLocal();
   renderGuildShopCatalog();
+  parseAbilitiesFromHiddenInput();
   renderNenAbilitiesList();
   renderUserSupportTickets();
+  renderTopTicketHud();
+  startTicketLiveClock();
   syncSlotDropdownUI();
-  bindEvents();
-  setActiveSectionIndicator("dados-agente");
-  syncNenCategoryFromSelect();
+  renderSiteReleaseNotesBanner();
   recalculateSkillsTable();
+  syncNenCategoryFromSelect();
+  setActiveSectionIndicator("dados-agente");
+  updatePasswordVisibilityUI();
   updateAuthUI();
   updateScreenAccess();
+  bindEvents();
   initFirebase();
 });
