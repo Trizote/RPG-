@@ -1,7 +1,8 @@
 /* ==========================================================================
    Ordem de Arkan - Ficha de Agente (script.js)
    Segurança front-end (XSS, Prototype Pollution, validação de faixa/tipo,
-   anti-spam de escrita, higiene de sessão, isTrusted guard e console guard)
+   anti-spam de escrita, higiene de sessão, sessionGen guard, isTrusted guard
+   e console guard)
    + Firebase Authentication & Cloud Firestore + Persistência de Sessão Estável
    + Isolamento real por guia/aba (incluindo abas duplicadas via TAB_RUNTIME_ID)
    + Diagnóstico Detalhado de Erros em Tempo Real (Firebase, Rede e Runtime)
@@ -307,6 +308,7 @@ function getSessionScopedKey(baseKey, sessionId = state.sessionId) {
 
 const state = {
   sessionId: getOrCreateSessionId(),
+  sessionGen: 1,
   user: null,
   offlineMode: false,
   firebaseReady: false,
@@ -378,6 +380,8 @@ function resetIsolatedSessionState(options = {}) {
   const keepOffline = Boolean(options.keepOffline);
   const previousSessionId = state.sessionId;
 
+  state.sessionGen += 1;
+
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
@@ -403,6 +407,7 @@ function resetIsolatedSessionState(options = {}) {
   }
 
   state.offlineMode = keepOffline;
+  state.isSaving = false;
   state.lastSavedSnapshot = "";
   state.baselineFields = createSafeRecord();
   state.lastCloudWriteAt = 0;
@@ -1156,11 +1161,27 @@ function renderTopTicketHud() {
 function startTicketLiveClock() {
   if (state.ticketClockTimer) return;
   state.ticketClockTimer = setInterval(() => {
-    renderTopTicketHud();
-    if (Array.isArray(state.supportTickets) && state.supportTickets.length > 0) {
+    if (document.visibilityState === "hidden") return;
+
+    const hasActiveTicket = Array.isArray(state.supportTickets) &&
+      state.supportTickets.some((t) => normalizeTicketStatus(t?.status) !== "done");
+    if (hasActiveTicket || state.ticketAutoNotice) {
+      renderTopTicketHud();
+    }
+
+    const supportModal = document.getElementById("suporte-modal");
+    if (supportModal && !supportModal.hidden && Array.isArray(state.supportTickets) && state.supportTickets.length > 0) {
       renderUserSupportTickets();
     }
-    if (isCurrentUserAdmin() && Array.isArray(state.adminInboxTickets) && state.adminInboxTickets.length > 0) {
+
+    const adminSupportSec = document.getElementById("admin-support-inbox-section");
+    if (
+      isCurrentUserAdmin() &&
+      adminSupportSec &&
+      !adminSupportSec.hidden &&
+      Array.isArray(state.adminInboxTickets) &&
+      state.adminInboxTickets.some((t) => normalizeTicketStatus(t?.status) !== "done")
+    ) {
       renderAdminSupportInbox(state.adminInboxTickets);
     }
   }, 1000);
@@ -1370,6 +1391,7 @@ async function handleSupportFormSubmit(event) {
     return;
   }
 
+  const genAtStart = state.sessionGen;
   state.isSubmittingSupport = true;
   const submitBtn = event.target?.querySelector('button[type="submit"]');
   if (submitBtn) submitBtn.disabled = true;
@@ -1414,15 +1436,20 @@ async function handleSupportFormSubmit(event) {
           nextFields[SUPPORT_FIELD_KEY] = JSON.stringify(state.supportTickets.slice(0, 10));
         });
 
+        if (genAtStart !== state.sessionGen) return;
+
         if (isCurrentUserAdmin()) {
           await refreshAdminSupportInbox();
         }
       } catch (err) {
+        if (genAtStart !== state.sessionGen) return;
         const errMsg = recordTechnicalError("Suporte Firestore", err);
         setSupportStatus(`Salvo localmente, mas falhou na nuvem: ${errMsg}`, "warning");
         return;
       }
     }
+
+    if (genAtStart !== state.sessionGen) return;
 
     const msgEl = document.getElementById("suporte-mensagem");
     if (msgEl) msgEl.value = "";
@@ -1510,8 +1537,12 @@ async function sendPresenceHeartbeat() {
   const presenceStr = buildPresencePayload();
   if (!presenceStr) return;
 
+  const genAtStart = state.sessionGen;
+  const uidAtStart = state.user.uid;
+
   try {
-    await patchDocumentFieldsSafe(state.user.uid, (nextFields) => {
+    await patchDocumentFieldsSafe(uidAtStart, (nextFields) => {
+      if (genAtStart !== state.sessionGen) return;
       nextFields[PRESENCE_FIELD_KEY] = presenceStr;
     });
   } catch {
@@ -1568,6 +1599,7 @@ function renderOnlineUsersTable(onlineEntries) {
     summaryEl.textContent = `${onlineEntries.length} usuário(s) online nos últimos 3 minutos.`;
   }
 
+  const fragment = document.createDocumentFragment();
   onlineEntries.forEach((entry) => {
     const tr = document.createElement("tr");
 
@@ -1605,18 +1637,22 @@ function renderOnlineUsersTable(onlineEntries) {
     tr.appendChild(tdSec);
     tr.appendChild(tdSeen);
     tr.appendChild(tdAction);
-    tbody.appendChild(tr);
+    fragment.appendChild(tr);
   });
+  tbody.appendChild(fragment);
 }
 
 async function refreshAdminOnlineUsersTable() {
   if (!isCurrentUserAdmin() || !state.firebaseReady || !state.db || !state.firebaseModules) return;
+  const genAtStart = state.sessionGen;
   const summaryEl = document.getElementById("admin-online-resumo");
   if (summaryEl) summaryEl.textContent = "Consultando usuários online...";
 
   try {
     const { collection, getDocs } = state.firebaseModules.firestoreMod;
     const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     const now = Date.now();
     const onlineList = [];
 
@@ -1641,6 +1677,7 @@ async function refreshAdminOnlineUsersTable() {
     onlineList.sort((a, b) => b.lastSeen - a.lastSeen);
     renderOnlineUsersTable(onlineList);
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Listar Online (Admin)", err);
     if (summaryEl) {
       summaryEl.textContent = msg;
@@ -1692,6 +1729,7 @@ async function handleAdminSetTicketStatus(ticket, nextStatus) {
   const targetDocUid = sanitizeTargetUid(ticket.ownerDocUid || ticket.uid);
   const normalizedNext = normalizeTicketStatus(nextStatus);
   const nowMs = Date.now();
+  const genAtStart = state.sessionGen;
 
   if (!targetDocUid || !state.firebaseReady || !state.db || !state.firebaseModules) {
     setStatusBanner("Não foi possível localizar o documento deste chamado no Firestore.", "warning");
@@ -1722,6 +1760,8 @@ async function handleAdminSetTicketStatus(ticket, nextStatus) {
       }
     });
 
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     if (targetDocUid === state.user?.uid && transitionedItem) {
       state.supportTickets = state.supportTickets.map((item) =>
         item.id === ticket.id ? transitionedItem : item
@@ -1740,6 +1780,7 @@ async function handleAdminSetTicketStatus(ticket, nextStatus) {
     );
     await refreshAdminSupportInbox();
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Atualizar Status Chamado", err);
     setStatusBanner(msg, "error");
   }
@@ -1748,6 +1789,7 @@ async function handleAdminSetTicketStatus(ticket, nextStatus) {
 async function handleAdminDeleteSupportTicket(ticket) {
   if (!isCurrentUserAdmin() || !ticket) return;
   const targetDocUid = sanitizeTargetUid(ticket.ownerDocUid || ticket.uid);
+  const genAtStart = state.sessionGen;
 
   if (!targetDocUid || !state.firebaseReady || !state.db || !state.firebaseModules) {
     setStatusBanner("Não foi possível localizar o documento deste chamado no Firestore.", "warning");
@@ -1769,6 +1811,8 @@ async function handleAdminDeleteSupportTicket(ticket) {
       }
     });
 
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     if (targetDocUid === state.user?.uid) {
       state.supportTickets = state.supportTickets.filter((item) => item.id !== ticket.id);
       persistSupportTicketsLocal();
@@ -1779,6 +1823,7 @@ async function handleAdminDeleteSupportTicket(ticket) {
     setStatusBanner("Chamado de suporte excluído com sucesso.", "success");
     await refreshAdminSupportInbox();
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Excluir Chamado Suporte", err);
     setStatusBanner(msg, "error");
   }
@@ -1855,6 +1900,7 @@ function renderAdminSupportInbox(tickets) {
   const doneCount = tickets.length - openCount;
   summary.textContent = `${tickets.length} chamado(s) · ${openCount} ativo(s) · ${doneCount} concluído(s).`;
 
+  const fragment = document.createDocumentFragment();
   tickets.forEach((t) => {
     const status = normalizeTicketStatus(t.status);
     const isDone = status === "done";
@@ -1963,18 +2009,22 @@ function renderAdminSupportInbox(tickets) {
 
     row.appendChild(info);
     row.appendChild(actions);
-    listBox.appendChild(row);
+    fragment.appendChild(row);
   });
+  listBox.appendChild(fragment);
 }
 
 async function refreshAdminSupportInbox() {
   if (!isCurrentUserAdmin() || !state.firebaseReady || !state.db || !state.firebaseModules) return;
+  const genAtStart = state.sessionGen;
   const summary = document.getElementById("admin-support-resumo");
   if (summary) summary.textContent = "Buscando chamados de suporte...";
 
   try {
     const { collection, getDocs } = state.firebaseModules.firestoreMod;
     const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     const uniqueById = new Map();
 
     snapAll.forEach((docSnap) => {
@@ -1998,6 +2048,7 @@ async function refreshAdminSupportInbox() {
     state.adminInboxTickets = allTickets.slice(0, 40);
     renderAdminSupportInbox(state.adminInboxTickets);
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Buscar Chamados (Admin)", err);
     if (summary) {
       summary.textContent = msg;
@@ -2318,6 +2369,7 @@ function renderNenAbilitiesList() {
     return;
   }
 
+  const fragment = document.createDocumentFragment();
   state.nenAbilities.forEach((hab) => {
     const card = document.createElement("div");
     card.className = "hab-item-card";
@@ -2377,8 +2429,9 @@ function renderNenAbilitiesList() {
 
     card.appendChild(info);
     card.appendChild(actions);
-    container.appendChild(card);
+    fragment.appendChild(card);
   });
+  container.appendChild(fragment);
 }
 
 function handleAddNenAbility() {
@@ -2521,9 +2574,11 @@ function handleUserImportJsonFile(event) {
     return;
   }
 
+  const genAtStart = state.sessionGen;
   const reader = new FileReader();
   reader.onload = async () => {
     try {
+      if (genAtStart !== state.sessionGen) return;
       const parsed = JSON.parse(String(reader.result || ""));
       if (!parsed || typeof parsed !== "object" || !parsed.fields || typeof parsed.fields !== "object") {
         setStatusBanner("Arquivo JSON inválido: estrutura de ficha não reconhecida.", "error");
@@ -2531,8 +2586,18 @@ function handleUserImportJsonFile(event) {
       }
 
       const safeFields = createSafeRecord();
-      Object.entries(parsed.fields).slice(0, 1500).forEach(([k, v]) => {
-        if (!isValidFieldKey(k) || k === ADMIN_NOTICE_FIELD_KEY || k === MULTI_SLOTS_FIELD_KEY) return;
+      Object.keys(parsed.fields).slice(0, 1500).forEach((k) => {
+        if (!Object.prototype.hasOwnProperty.call(parsed.fields, k)) return;
+        if (
+          !isValidFieldKey(k) ||
+          k === ADMIN_NOTICE_FIELD_KEY ||
+          k === MULTI_SLOTS_FIELD_KEY ||
+          k === PRESENCE_FIELD_KEY ||
+          k === SUPPORT_FIELD_KEY
+        ) {
+          return;
+        }
+        const v = parsed.fields[k];
         if (typeof v === "boolean") safeFields[k] = v;
         else if (typeof v === "string" || typeof v === "number") safeFields[k] = String(v).slice(0, 30000);
       });
@@ -2560,12 +2625,26 @@ function renderGuildShopCatalog() {
   if (!listEl) return;
 
   listEl.innerHTML = "";
+  const fragment = document.createDocumentFragment();
   GUILD_SHOP_CATALOG.forEach((item) => {
     const row = document.createElement("div");
     row.className = "guilda-loja-item";
 
     const info = document.createElement("div");
-    info.innerHTML = `<strong>${item.name}</strong> · Cat. ${item.category} · Espaço ${item.space} · <strong>${item.price} moedas</strong><br><small>${item.desc}</small>`;
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = item.name;
+    const midText = document.createTextNode(` · Cat. ${item.category} · Espaço ${item.space} · `);
+    const priceEl = document.createElement("strong");
+    priceEl.textContent = `${item.price} moedas`;
+    const br = document.createElement("br");
+    const descEl = document.createElement("small");
+    descEl.textContent = item.desc;
+
+    info.appendChild(nameEl);
+    info.appendChild(midText);
+    info.appendChild(priceEl);
+    info.appendChild(br);
+    info.appendChild(descEl);
 
     const buyBtn = document.createElement("button");
     buyBtn.type = "button";
@@ -2575,8 +2654,9 @@ function renderGuildShopCatalog() {
 
     row.appendChild(info);
     row.appendChild(buyBtn);
-    listEl.appendChild(row);
+    fragment.appendChild(row);
   });
+  listEl.appendChild(fragment);
 }
 
 function spendGuildCoins(amount, reasonText) {
@@ -2929,13 +3009,14 @@ function startNoticeRealtimeListener(targetUid) {
   const { doc, onSnapshot } = state.firebaseModules.firestoreMod;
   if (typeof onSnapshot !== "function") return;
 
+  const genAtStart = state.sessionGen;
   const docRef = doc(state.db, FIRESTORE_COLLECTION, cleanUid);
   state.listenedNoticeUid = cleanUid;
 
   state.noticeUnsubscribe = onSnapshot(
     docRef,
     (snap) => {
-      if (!state.user || state.offlineMode) return;
+      if (genAtStart !== state.sessionGen || !state.user || state.offlineMode) return;
       const fields = snap.exists() ? snap.data()?.fields : null;
 
       const nextNotice = parseActiveNoticeFromFields(fields);
@@ -2975,6 +3056,7 @@ function startNoticeRealtimeListener(targetUid) {
       }
     },
     (err) => {
+      if (genAtStart !== state.sessionGen) return;
       recordTechnicalError("Listener Tempo Real (onSnapshot)", err, `UID alvo: ${cleanUid}`);
     }
   );
@@ -4123,8 +4205,10 @@ async function handleAdminImportJson(rawJsonText) {
     }
 
     const safeFields = createSafeRecord();
-    Object.entries(parsed.fields).slice(0, 1500).forEach(([k, v]) => {
+    Object.keys(parsed.fields).slice(0, 1500).forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(parsed.fields, k)) return;
       if (!isValidFieldKey(k)) return;
+      const v = parsed.fields[k];
       if (typeof v === "boolean") safeFields[k] = v;
       else if (typeof v === "string" || typeof v === "number") safeFields[k] = String(v).slice(0, 30000);
     });
@@ -4284,6 +4368,7 @@ async function handleAdminSendNotice(overrideData) {
     return;
   }
 
+  const genAtStart = state.sessionGen;
   state.adminDraftUid = targetUid;
   state.adminTargetUid = targetUid;
   saveAdminTargetUidToStorage(targetUid);
@@ -4293,6 +4378,8 @@ async function handleAdminSendNotice(overrideData) {
 
   try {
     const nextFields = await writeNoticeToSingleUid(targetUid, encodedPayload);
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     state.lastCloudWriteAt = Date.now();
     state.adminDraftNoticeText = "";
 
@@ -4309,6 +4396,7 @@ async function handleAdminSendNotice(overrideData) {
       "success"
     );
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Enviar Recado Admin", err, `Destino: ${targetUid}`);
     setStatusBanner(msg, "error");
   }
@@ -4332,11 +4420,14 @@ async function handleAdminSendNoticeToAll(overrideData) {
     return;
   }
 
+  const genAtStart = state.sessionGen;
   const { collection, getDocs } = state.firebaseModules.firestoreMod;
 
   try {
     const uidSet = new Set();
     const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     snapAll.forEach((docSnap) => {
       const cleanId = sanitizeTargetUid(docSnap.id);
       if (cleanId && cleanId !== ADMIN_UID && !cleanId.startsWith("__")) {
@@ -4360,6 +4451,8 @@ async function handleAdminSendNoticeToAll(overrideData) {
     const results = await Promise.allSettled(
       allTargetUids.map((uid) => writeNoticeToSingleUid(uid, encodedPayload))
     );
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     const sentCount = results.filter((r) => r.status === "fulfilled").length;
 
     state.lastCloudWriteAt = Date.now();
@@ -4381,6 +4474,7 @@ async function handleAdminSendNoticeToAll(overrideData) {
       sentCount > 0 ? "success" : "error"
     );
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Enviar Recado Global", err);
     setStatusBanner(msg, "error");
   }
@@ -4392,11 +4486,14 @@ async function handleAdminClearNoticeFromAll() {
     return;
   }
 
+  const genAtStart = state.sessionGen;
   const { collection, getDocs } = state.firebaseModules.firestoreMod;
 
   try {
     const uidSet = new Set();
     const snapAll = await getDocs(collection(state.db, FIRESTORE_COLLECTION));
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     snapAll.forEach((docSnap) => {
       const cleanId = sanitizeTargetUid(docSnap.id);
       if (cleanId && cleanId !== ADMIN_UID && !cleanId.startsWith("__")) {
@@ -4420,6 +4517,8 @@ async function handleAdminClearNoticeFromAll() {
     const results = await Promise.allSettled(
       targetList.map((cleanId) => patchDocumentFieldsSafe(cleanId, null, [ADMIN_NOTICE_FIELD_KEY]))
     );
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     const cleared = results.filter((r) => r.status === "fulfilled").length;
 
     state.lastCloudWriteAt = Date.now();
@@ -4439,6 +4538,7 @@ async function handleAdminClearNoticeFromAll() {
       cleared > 0 ? "success" : "warning"
     );
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Remover Recados de Todos", err);
     setStatusBanner(msg, "error");
   }
@@ -4463,8 +4563,11 @@ async function handleAdminClearNotice(event, explicitUidOverride) {
     return;
   }
 
+  const genAtStart = state.sessionGen;
   try {
     await patchDocumentFieldsSafe(targetUid, null, [ADMIN_NOTICE_FIELD_KEY]);
+    if (genAtStart !== state.sessionGen || !isCurrentUserAdmin()) return;
+
     state.lastCloudWriteAt = Date.now();
 
     if (getActiveTargetUid() === targetUid) {
@@ -4477,6 +4580,7 @@ async function handleAdminClearNotice(event, explicitUidOverride) {
     appendAdminLog(`Recado removido do UID ${targetUid}`);
     setStatusBanner(`Recado removido do UID ${targetUid}.`, "success");
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Remover Recado Admin", err, `UID: ${targetUid}`);
     setStatusBanner(msg, "error");
   }
@@ -5589,6 +5693,7 @@ async function handleClearSheetData(event) {
     return;
   }
 
+  const genAtStart = state.sessionGen;
   state.isSaving = true;
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
@@ -5640,6 +5745,8 @@ async function handleClearSheetData(event) {
       await setDoc(docRef, emptyPayload);
     });
 
+    if (genAtStart !== state.sessionGen) return;
+
     state.lastCloudWriteAt = Date.now();
     clearLocalData();
     resetSheetFieldsToDefault();
@@ -5650,10 +5757,13 @@ async function handleClearSheetData(event) {
     }
     setStatusBanner("Ficha apagada com sucesso na tela, no navegador e na nuvem.", "success");
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Excluir Ficha", err, `UID: ${targetUid}`);
     setStatusBanner(msg, "error");
   } finally {
-    state.isSaving = false;
+    if (genAtStart === state.sessionGen) {
+      state.isSaving = false;
+    }
   }
 }
 
@@ -5671,6 +5781,7 @@ async function handleDeleteAccount(event) {
   }
   if (state.isDeleting) return;
 
+  const genAtStart = state.sessionGen;
   state.isDeleting = true;
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
@@ -5706,8 +5817,10 @@ async function handleDeleteAccount(event) {
     updateScreenAccess();
     setStatusBanner("Conta e dados excluídos com sucesso.", "success");
   } catch (err) {
-    const msg = recordTechnicalError("Excluir Conta Firebase", err, `UID: ${uid}`);
-    setStatusBanner(msg, "error");
+    if (genAtStart === state.sessionGen) {
+      const msg = recordTechnicalError("Excluir Conta Firebase", err, `UID: ${uid}`);
+      setStatusBanner(msg, "error");
+    }
   } finally {
     state.isDeleting = false;
   }
@@ -5717,10 +5830,13 @@ async function loadFromFirestore(targetUid, isInspectingOther = false) {
   const cleanUid = sanitizeTargetUid(targetUid);
   if (!cleanUid || !state.firebaseReady || !state.db || !state.firebaseModules) return;
 
+  const genAtStart = state.sessionGen;
   try {
     const { doc, getDoc } = state.firebaseModules.firestoreMod;
     const docRef = doc(state.db, FIRESTORE_COLLECTION, cleanUid);
     const snap = await getDoc(docRef);
+
+    if (genAtStart !== state.sessionGen || !state.user || state.offlineMode) return;
 
     if (snap.exists()) {
       const remoteData = snap.data();
@@ -5748,6 +5864,7 @@ async function loadFromFirestore(targetUid, isInspectingOther = false) {
       );
     }
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Carregar Ficha (Firestore)", err, `UID: ${cleanUid}`);
     setStatusBanner(msg, "error");
   }
@@ -5783,13 +5900,19 @@ async function saveToFirestore(manual = false) {
     return;
   }
 
+  const genAtStart = state.sessionGen;
+  const uidAtStart = state.user.uid;
   state.isSaving = true;
+
   try {
     await enqueueFirestoreWrite(targetUid, async () => {
       const { doc, setDoc } = state.firebaseModules.firestoreMod;
       const docRef = doc(state.db, FIRESTORE_COLLECTION, targetUid);
       await setDoc(docRef, payload);
     });
+
+    if (genAtStart !== state.sessionGen || !state.user || state.user.uid !== uidAtStart) return;
+
     state.lastCloudWriteAt = Date.now();
     state.lastSavedSnapshot = nextSnapshot;
     captureBaselineFields(payload.fields);
@@ -5808,10 +5931,13 @@ async function saveToFirestore(manual = false) {
       );
     }
   } catch (err) {
+    if (genAtStart !== state.sessionGen) return;
     const msg = recordTechnicalError("Salvar Ficha (Firestore)", err, `UID: ${targetUid}`);
     setStatusBanner(msg, "error");
   } finally {
-    state.isSaving = false;
+    if (genAtStart === state.sessionGen) {
+      state.isSaving = false;
+    }
   }
 }
 
@@ -5909,30 +6035,14 @@ function bindEvents() {
     });
   }
 
-  const goCloudBtn = document.getElementById("btn-ir-login-nuvem");
-  if (goCloudBtn) {
-    goCloudBtn.addEventListener("click", handleGoToCloudLoginFromOffline);
+  const returnEntryBtn = document.getElementById("btn-voltar-entrada");
+  if (returnEntryBtn) {
+    returnEntryBtn.addEventListener("click", handleReturnToEntryScreen);
   }
 
-  const backEntryBtn = document.getElementById("btn-voltar-entrada");
-  if (backEntryBtn) {
-    backEntryBtn.addEventListener("click", handleReturnToEntryScreen);
-  }
-
-  const syncBtn = document.getElementById("auth-sync-btn");
-  if (syncBtn) {
-    syncBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      persistSheet(true);
-    });
-  }
-
-  const saveSheetBtn = document.getElementById("btn-save-sheet");
-  if (saveSheetBtn) {
-    saveSheetBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      persistSheet(true);
-    });
+  const offlineToLoginBtn = document.getElementById("offline-ir-login-btn");
+  if (offlineToLoginBtn) {
+    offlineToLoginBtn.addEventListener("click", handleGoToCloudLoginFromOffline);
   }
 
   const logoutBtn = document.getElementById("auth-logout-btn");
@@ -5940,92 +6050,142 @@ function bindEvents() {
     logoutBtn.addEventListener("click", handleLogout);
   }
 
-  const clearOpenBtn = document.getElementById("sheet-clear-open-btn");
-  if (clearOpenBtn) {
-    clearOpenBtn.addEventListener("click", (event) => {
+  const clearSheetBtn = document.getElementById("btn-apagar-ficha");
+  if (clearSheetBtn) {
+    clearSheetBtn.addEventListener("click", (event) => {
       if (event && event.isTrusted === false) return;
       setClearSheetConfirmVisible(true);
     });
   }
 
-  const clearOfflineBtn = document.getElementById("sheet-clear-offline-btn");
-  if (clearOfflineBtn) {
-    clearOfflineBtn.addEventListener("click", handleClearSheetData);
+  const confirmClearSheetBtn = document.getElementById("btn-confirmar-apagar-ficha");
+  if (confirmClearSheetBtn) {
+    confirmClearSheetBtn.addEventListener("click", handleClearSheetData);
   }
 
-  const clearCancelBtn = document.getElementById("sheet-clear-cancel-btn");
-  if (clearCancelBtn) {
-    clearCancelBtn.addEventListener("click", (event) => {
+  const cancelClearSheetBtn = document.getElementById("btn-cancelar-apagar-ficha");
+  if (cancelClearSheetBtn) {
+    cancelClearSheetBtn.addEventListener("click", (event) => {
       if (event && event.isTrusted === false) return;
       setClearSheetConfirmVisible(false);
     });
   }
 
-  const clearConfirmBtn = document.getElementById("sheet-clear-confirm-btn");
-  if (clearConfirmBtn) {
-    clearConfirmBtn.addEventListener("click", handleClearSheetData);
-  }
-
-  const deleteOpenBtn = document.getElementById("auth-delete-open-btn");
-  if (deleteOpenBtn) {
-    deleteOpenBtn.addEventListener("click", (event) => {
+  const openDeleteBtn = document.getElementById("auth-delete-account-btn");
+  if (openDeleteBtn) {
+    openDeleteBtn.addEventListener("click", (event) => {
       if (event && event.isTrusted === false) return;
       setDeleteConfirmVisible(true);
     });
   }
 
-  const deleteCancelBtn = document.getElementById("auth-delete-cancel-btn");
-  if (deleteCancelBtn) {
-    deleteCancelBtn.addEventListener("click", (event) => {
+  const confirmDeleteBtn = document.getElementById("auth-confirm-delete-btn");
+  if (confirmDeleteBtn) {
+    confirmDeleteBtn.addEventListener("click", handleDeleteAccount);
+  }
+
+  const cancelDeleteBtn = document.getElementById("auth-cancel-delete-btn");
+  if (cancelDeleteBtn) {
+    cancelDeleteBtn.addEventListener("click", (event) => {
       if (event && event.isTrusted === false) return;
       setDeleteConfirmVisible(false);
     });
   }
 
-  const deleteConfirmBtn = document.getElementById("auth-delete-confirm-btn");
-  if (deleteConfirmBtn) {
-    deleteConfirmBtn.addEventListener("click", handleDeleteAccount);
-  }
-
-  const lgpdAcceptBtn = document.getElementById("lgpd-accept-btn");
-  if (lgpdAcceptBtn) {
-    lgpdAcceptBtn.addEventListener("click", (event) => {
+  const saveBtn = document.getElementById("btn-salvar-ficha");
+  if (saveBtn) {
+    saveBtn.addEventListener("click", (event) => {
       if (event && event.isTrusted === false) return;
-      aceitarLgpdBanner();
+      persistSheet(true);
     });
   }
 
-  const rodapeDetailsBtn = document.getElementById("btn-rodape-detalhes");
-  const rodapeLgpdPanel = document.getElementById("rodape-painel-lgpd");
-  if (rodapeDetailsBtn && rodapeLgpdPanel) {
-    rodapeDetailsBtn.addEventListener("click", (event) => {
-      if (event && event.isTrusted === false) return;
-      const expanded = rodapeDetailsBtn.getAttribute("aria-expanded") === "true";
-      const nextExpanded = !expanded;
-      rodapeDetailsBtn.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
-      rodapeLgpdPanel.hidden = !nextExpanded;
+  const exportJsonBtn = document.getElementById("btn-exportar-json-usuario");
+  if (exportJsonBtn) {
+    exportJsonBtn.addEventListener("click", handleUserExportJson);
+  }
+
+  const importJsonInput = document.getElementById("input-importar-json-usuario");
+  if (importJsonInput) {
+    importJsonInput.addEventListener("change", handleUserImportJsonFile);
+  }
+
+  const printBtn = document.getElementById("btn-imprimir-ficha");
+  if (printBtn) {
+    printBtn.addEventListener("click", () => window.print());
+  }
+
+  const slotSelectEl = document.getElementById("ficha-slot-select");
+  if (slotSelectEl) {
+    slotSelectEl.addEventListener("change", () => {
+      handleSwitchAccountSlot(slotSelectEl.value);
     });
   }
 
-  [
-    "btn-abrir-suporte",
-    "btn-abrir-suporte-entrada",
-    "btn-abrir-suporte-sessao",
-    "btn-abrir-suporte-offline",
-    "btn-abrir-suporte-rodape"
-  ].forEach((id) => {
-    const btn = document.getElementById(id);
-    if (btn) {
-      btn.addEventListener("click", (event) => {
-        if (event && event.isTrusted === false) return;
-        openSupportModal();
-      });
-    }
+  const newSlotBtn = document.getElementById("btn-nova-ficha-slot");
+  if (newSlotBtn) {
+    newSlotBtn.addEventListener("click", handleCreateNewAccountSlot);
+  }
+
+  const deleteSlotBtn = document.getElementById("btn-excluir-ficha-slot");
+  if (deleteSlotBtn) {
+    deleteSlotBtn.addEventListener("click", handleDeleteCurrentAccountSlot);
+  }
+
+  const addHabBtn = document.getElementById("btn-adicionar-habilidade");
+  if (addHabBtn) {
+    addHabBtn.addEventListener("click", handleAddNenAbility);
+  }
+
+  const nenNodes = document.querySelectorAll(".nen-node[data-nen-node]");
+  nenNodes.forEach((node) => {
+    node.addEventListener("click", () => {
+      if (isInspectionReadOnlyActive()) return;
+      const cat = node.dataset.nenNode;
+      const selectEl = document.getElementById("categoria-principal-nen");
+      if (selectEl && cat) {
+        selectEl.value = cat;
+        applyNenCategoryTheme(cat);
+        scheduleAutoSave();
+      }
+    });
   });
+
+  const spendCoinsBtn = document.getElementById("btn-gastar-moedas");
+  if (spendCoinsBtn) {
+    spendCoinsBtn.addEventListener("click", () => {
+      const valEl = document.getElementById("guilda-gasto-valor");
+      const reasonEl = document.getElementById("guilda-gasto-motivo");
+      const val = Math.trunc(Number(valEl?.value) || 0);
+      if (val <= 0) {
+        setStatusBanner("Informe um valor positivo de moedas para gastar.", "warning");
+        return;
+      }
+      const reason = sanitizeSingleLine(reasonEl?.value || "Despesa na Guilda", 80) || "Despesa na Guilda";
+      if (spendGuildCoins(val, reason)) {
+        if (valEl) valEl.value = "";
+        if (reasonEl) reasonEl.value = "";
+      }
+    });
+  }
+
+  const openSupportBtn = document.getElementById("btn-abrir-suporte");
+  if (openSupportBtn) {
+    openSupportBtn.addEventListener("click", openSupportModal);
+  }
 
   const closeSupportBtn = document.getElementById("btn-fechar-suporte");
   if (closeSupportBtn) {
     closeSupportBtn.addEventListener("click", closeSupportModal);
+  }
+
+  const supportModal = document.getElementById("suporte-modal");
+  if (supportModal) {
+    supportModal.addEventListener("click", (event) => {
+      if (event.target === supportModal) {
+        closeSupportModal();
+      }
+    });
   }
 
   const supportForm = document.getElementById("suporte-form");
@@ -6043,154 +6203,102 @@ function bindEvents() {
     refreshOnlineBtn.addEventListener("click", refreshAdminOnlineUsersTable);
   }
 
-  const refreshSupportAdminBtn = document.getElementById("btn-atualizar-suporte-admin");
-  if (refreshSupportAdminBtn) {
-    refreshSupportAdminBtn.addEventListener("click", refreshAdminSupportInbox);
-  }
-
-  const slotSelectEl = document.getElementById("ficha-slot-select");
-  if (slotSelectEl) {
-    slotSelectEl.addEventListener("change", (event) => {
-      handleSwitchAccountSlot(event.target.value);
-    });
-  }
-
-  const newSlotBtn = document.getElementById("btn-novo-slot-ficha");
-  if (newSlotBtn) {
-    newSlotBtn.addEventListener("click", handleCreateNewAccountSlot);
-  }
-
-  const delSlotBtn = document.getElementById("btn-remover-slot-ficha");
-  if (delSlotBtn) {
-    delSlotBtn.addEventListener("click", handleDeleteCurrentAccountSlot);
-  }
-
-  const exportJsonBtn = document.getElementById("btn-exportar-json");
-  if (exportJsonBtn) {
-    exportJsonBtn.addEventListener("click", handleUserExportJson);
-  }
-
-  const importJsonInput = document.getElementById("input-importar-json");
-  if (importJsonInput) {
-    importJsonInput.addEventListener("change", handleUserImportJsonFile);
-  }
-
-  const printPdfBtn = document.getElementById("btn-imprimir-ficha");
-  if (printPdfBtn) {
-    printPdfBtn.addEventListener("click", () => {
-      recalculateSkillsTable();
-      window.print();
-    });
-  }
-
-  const addAbilityBtn = document.getElementById("btn-adicionar-habilidade");
-  if (addAbilityBtn) {
-    addAbilityBtn.addEventListener("click", handleAddNenAbility);
-  }
-
-  const hexNodes = document.querySelectorAll(".nen-node[data-nen-node]");
-  hexNodes.forEach((node) => {
-    node.addEventListener("click", () => {
-      if (isInspectionReadOnlyActive()) return;
-      const cat = node.getAttribute("data-nen-node") || "";
-      const selectEl = document.getElementById("categoria-principal-nen");
-      if (selectEl && cat) {
-        selectEl.value = cat;
-        applyNenCategoryTheme(cat);
-        scheduleAutoSave();
-      }
-    });
-  });
-
-  const guildSpendBtn = document.getElementById("btn-guilda-gastar");
-  if (guildSpendBtn) {
-    guildSpendBtn.addEventListener("click", () => {
-      const valEl = document.getElementById("guilda-gasto-valor");
-      const reasonEl = document.getElementById("guilda-gasto-motivo");
-      const amount = Number(valEl ? valEl.value : 0);
-      if (!Number.isFinite(amount) || amount <= 0) {
-        setStatusBanner("Informe um valor positivo de moedas para gastar.", "warning");
-        return;
-      }
-      const reason = sanitizeSingleLine(reasonEl ? reasonEl.value : "", 80) || "Despesa da Guilda";
-      if (spendGuildCoins(amount, reason)) {
-        if (valEl) valEl.value = "";
-        if (reasonEl) reasonEl.value = "";
-      }
-    });
-  }
-
-  const autoCalcCheck = document.getElementById("auto-calc-status");
-  if (autoCalcCheck) {
-    autoCalcCheck.addEventListener("change", () => {
-      recalculateSkillsTable();
-      scheduleAutoSave();
-    });
-  }
-
-  const nenSelect = document.getElementById("categoria-principal-nen");
-  if (nenSelect) {
-    nenSelect.addEventListener("change", (event) => {
+  const lgpdBtn = document.getElementById("lgpd-accept-btn");
+  if (lgpdBtn) {
+    lgpdBtn.addEventListener("click", (event) => {
       if (event && event.isTrusted === false) return;
+      aceitarLgpdBanner();
+    });
+  }
+
+  const nenCategorySelect = document.getElementById("categoria-principal-nen");
+  if (nenCategorySelect) {
+    nenCategorySelect.addEventListener("change", () => {
       syncNenCategoryFromSelect();
-      scheduleAutoSave();
     });
   }
 
   const mainEl = document.querySelector("main.container");
   if (mainEl) {
-    const onFieldChange = (event) => {
-      if (event && event.isTrusted === false) return;
+    mainEl.addEventListener("input", (event) => {
       const target = event.target;
       if (!target || target.closest("#login-firebase")) return;
-      if (
-        target.id === "hab-nome-input" ||
-        target.id === "hab-tipo-input" ||
-        target.id === "hab-custo-input" ||
-        target.id === "hab-desc-input" ||
-        target.id === "guilda-gasto-valor" ||
-        target.id === "guilda-gasto-motivo" ||
-        target.id === "suporte-mensagem"
-      ) {
-        return;
-      }
-
-      if (isInspectionReadOnlyActive()) {
-        event.preventDefault();
-        return;
-      }
-
+      if (isInspectionReadOnlyActive()) return;
       if (target.id === "categoria-principal-nen") {
         syncNenCategoryFromSelect();
-      } else if (
-        target.id === "nv-val" ||
-        target.id === "rank-val" ||
-        target.id === "espacos-max"
-      ) {
-        syncAdminQuickInputsFromSheet();
-        renderAdminCommandFunctionsBelow();
       }
-
-      if (target.id === "nome" && state.user && !state.offlineMode) {
-        saveCurrentFormIntoActiveSlotMemory();
-      }
-
       recalculateSkillsTable();
       scheduleAutoSave();
-    };
+    });
 
-    mainEl.addEventListener("input", onFieldChange);
-    mainEl.addEventListener("change", onFieldChange);
+    mainEl.addEventListener("change", (event) => {
+      const target = event.target;
+      if (!target || target.closest("#login-firebase")) return;
+      if (isInspectionReadOnlyActive()) return;
+      if (target.id === "categoria-principal-nen") {
+        syncNenCategoryFromSelect();
+      }
+      recalculateSkillsTable();
+      scheduleAutoSave();
+    });
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && state.user && !state.offlineMode) {
-      sendPresenceHeartbeat();
-      if (isCurrentUserAdmin()) {
-        refreshAdminOnlineUsersTable();
-        refreshAdminSupportInbox();
+    if (document.visibilityState === "hidden") {
+      if (state.saveTimer && state.user && !state.offlineMode && !isInspectionReadOnlyActive()) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
+        saveToFirestore(false);
+      }
+    } else if (document.visibilityState === "visible") {
+      if (state.user && !state.offlineMode) {
+        sendPresenceHeartbeat();
+        startNoticeRealtimeListener(getActiveTargetUid());
+      }
+      renderSiteReleaseNotesBanner();
+      renderTopTicketHud();
+      if (pruneExpiredNoticeInMemory()) {
+        renderPlayerNoticeBanner();
+        renderAdminCommandFunctionsBelow();
       }
     }
+  });
+
+  window.addEventListener("pagehide", () => {
+    stopPresenceHeartbeat();
+    stopNoticeRealtimeListener();
+    if (state.ticketClockTimer) {
+      clearInterval(state.ticketClockTimer);
+      state.ticketClockTimer = null;
+    }
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    if (state.noticeExpiryTimer) {
+      clearTimeout(state.noticeExpiryTimer);
+      state.noticeExpiryTimer = null;
+    }
+    if (state.ticketAutoNoticeTimer) {
+      clearTimeout(state.ticketAutoNoticeTimer);
+      state.ticketAutoNoticeTimer = null;
+    }
+  });
+
+  window.addEventListener("online", () => {
+    setStatusBanner("Conexão com a internet restabelecida.", "success");
+    if (state.user && !state.offlineMode) {
+      sendPresenceHeartbeat();
+      startNoticeRealtimeListener(getActiveTargetUid());
+    }
+  });
+
+  window.addEventListener("offline", () => {
+    const msg = recordTechnicalError("Rede do Navegador", {
+      code: "offline-browser",
+      message: "O navegador ficou sem conexão com a internet."
+    });
+    setStatusBanner(msg, "warning");
   });
 }
 
@@ -6198,26 +6306,23 @@ function bindEvents() {
    Inicialização
    -------------------------------------------------------------------------- */
 document.addEventListener("DOMContentLoaded", () => {
-  writeSessionRecordToStorage(state.sessionId);
-  initGlobalErrorHandlers();
   initConsoleSecurityGuard();
+  initGlobalErrorHandlers();
   hardenExternalLinks();
+  clearAuthSensitiveInputs();
   captureInitialControlDefaults();
   loadSupportTicketsLocal();
   renderGuildShopCatalog();
-  parseAbilitiesFromHiddenInput();
   renderNenAbilitiesList();
   renderUserSupportTickets();
   renderTopTicketHud();
   startTicketLiveClock();
   syncSlotDropdownUI();
-  renderSiteReleaseNotesBanner();
+  setLgpdBannerVisibility(true);
+  bindEvents();
   recalculateSkillsTable();
   syncNenCategoryFromSelect();
-  setActiveSectionIndicator("dados-agente");
-  updatePasswordVisibilityUI();
   updateAuthUI();
   updateScreenAccess();
-  bindEvents();
   initFirebase();
 });
