@@ -3017,12 +3017,11 @@ function renderPlayerNoticeBanner() {
   }
 
   const isUrgent = state.activeNotice.priority === "urgent";
-  banner.style.border = isUrgent
-    ? "1px solid rgba(255, 99, 99, 0.85)"
-    : "1px solid rgba(255, 217, 102, 0.55)";
-  banner.style.background = isUrgent
-    ? "rgba(62, 22, 28, 0.96)"
-    : "rgba(34, 42, 54, 0.96)";
+  banner.classList.toggle("is-urgent", isUrgent);
+  banner.classList.toggle("is-normal", !isUrgent);
+  banner.style.border = "";
+  banner.style.background = "";
+  banner.style.boxShadow = "";
 
   const expDate = new Date(state.activeNotice.expiresAt);
   const expFormatted = expDate.toLocaleString("pt-BR", {
@@ -3081,6 +3080,7 @@ function ensurePlayerNoticeBannerElement() {
     "background: rgba(34, 42, 54, 0.96)",
     "color: #f4f6f8"
   ].join(";");
+  box.classList.add("is-normal");
 
   const releaseBanner = document.getElementById("site-release-notes-banner");
   const adminBar = document.getElementById("admin-uid-bar");

@@ -1881,3 +1881,17 @@ html[data-nen-categoria="especializacao"] #tabela-pericias input:not(.total-cell
     text-shadow: none !important;
   }
 }
+
+#player-admin-notice-banner.is-normal {
+  background: linear-gradient(135deg, rgba(24, 34, 48, 0.98) 0%, rgba(15, 24, 36, 0.99) 100%) !important;
+  border: 1px solid rgba(244, 201, 93, 0.52) !important;
+  border-left: 4px solid var(--destaque-ouro) !important;
+  box-shadow: 0 10px 24px rgba(2, 10, 15, 0.52) !important;
+}
+
+#player-admin-notice-banner.is-urgent {
+  background: linear-gradient(135deg, rgba(64, 18, 26, 0.98) 0%, rgba(36, 11, 17, 0.99) 100%) !important;
+  border: 1px solid rgba(255, 107, 107, 0.85) !important;
+  border-left: 4px solid #ff6b6b !important;
+  box-shadow: 0 12px 28px rgba(88, 12, 22, 0.55) !important;
+}
