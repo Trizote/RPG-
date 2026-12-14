@@ -70,6 +70,7 @@ const MAX_ADMIN_LOGS = 25;
 const OVERLOAD_SKILL_PENALTY = -5;
 const ONLINE_WINDOW_MS = 3 * 60 * 1000;
 const HEARTBEAT_INTERVAL_MS = 60 * 1000;
+const FIREBASE_INIT_TIMEOUT_MS = 12000;
 
 const NEN_RING_ORDER = Object.freeze([
   "reforco",
@@ -410,7 +411,6 @@ function resetIsolatedSessionState(options = {}) {
   state.adminTargetUid = "";
   state.adminRecentUids = [];
   state.adminReadOnly = false;
-  state.adminLogs = [];
   state.adminActiveCommand = "";
   state.adminAllCommandsActive = false;
   state.adminDraftUid = "";
@@ -576,6 +576,8 @@ function formatDetailedErrorMessage(contextLabel, err, extraMeta = "") {
   let friendlyHint = "";
   if (navigator.onLine === false || code === "offline-browser") {
     friendlyHint = "Sem conexão com a internet no navegador.";
+  } else if (code === "init-timeout") {
+    friendlyHint = "Tempo esgotado ao carregar o SDK do Firebase (verifique rede ou bloqueadores).";
   } else if (code === "permission-denied" || code === "firestore/permission-denied") {
     friendlyHint = "Permissão negada nas regras do Firestore (verifique regras, UID ou tamanho/campos do documento).";
   } else if (code === "unauthenticated" || code === "firestore/unauthenticated") {
@@ -605,12 +607,15 @@ function formatDetailedErrorMessage(contextLabel, err, extraMeta = "") {
 }
 
 function ensureErrorDiagnosticBox() {
+  if (!document.body) return null;
+
   let box = document.getElementById("debug-error-box");
   if (!box) {
     const statusBanner = document.getElementById("status-banner");
     const mainEl = document.querySelector("main.container");
-    const parent = statusBanner && statusBanner.parentNode ? statusBanner.parentNode : mainEl;
-    if (!parent) return;
+    const parent = statusBanner && statusBanner.parentNode
+      ? statusBanner.parentNode
+      : (mainEl && mainEl.parentNode ? mainEl.parentNode : document.body);
 
     box = document.createElement("div");
     box.id = "debug-error-box";
@@ -618,16 +623,19 @@ function ensureErrorDiagnosticBox() {
     box.setAttribute("role", "alert");
     if (statusBanner && statusBanner.parentNode === parent) {
       parent.insertBefore(box, statusBanner.nextSibling);
+    } else if (mainEl && mainEl.parentNode === parent) {
+      parent.insertBefore(box, mainEl);
     } else {
-      parent.prepend(box);
+      parent.appendChild(box);
     }
   }
 
-  if (document.getElementById("debug-error-list")) return;
+  if (document.getElementById("debug-error-list")) return box;
 
   box.style.cssText = [
-    "margin: 8px 0 14px",
+    "margin: 10px auto 14px",
     "padding: 12px 14px",
+    "max-width: 1120px",
     "border-radius: 10px",
     "border: 1px solid rgba(255, 107, 107, 0.75)",
     "background: rgba(54, 18, 24, 0.96)",
@@ -681,6 +689,23 @@ function ensureErrorDiagnosticBox() {
 
   box.appendChild(header);
   box.appendChild(list);
+  return box;
+}
+
+function flushErrorLogToDom() {
+  if (!state.lastErrorLog.length) return;
+  const box = ensureErrorDiagnosticBox();
+  const list = document.getElementById("debug-error-list");
+  if (!box || !list) return;
+
+  list.innerHTML = "";
+  state.lastErrorLog.forEach((line) => {
+    const li = document.createElement("li");
+    li.textContent = line;
+    li.style.marginBottom = "4px";
+    list.appendChild(li);
+  });
+  box.hidden = false;
 }
 
 function recordTechnicalError(contextLabel, err, extraMeta = "") {
@@ -699,20 +724,7 @@ function recordTechnicalError(contextLabel, err, extraMeta = "") {
   }
 
   state.lastErrorLog = [entry, ...state.lastErrorLog].slice(0, 12);
-
-  ensureErrorDiagnosticBox();
-  const box = document.getElementById("debug-error-box");
-  const list = document.getElementById("debug-error-list");
-  if (box && list) {
-    list.innerHTML = "";
-    state.lastErrorLog.forEach((line) => {
-      const li = document.createElement("li");
-      li.textContent = line;
-      li.style.marginBottom = "4px";
-      list.appendChild(li);
-    });
-    box.hidden = false;
-  }
+  flushErrorLogToDom();
 
   return formatted;
 }
@@ -732,6 +744,7 @@ function initGlobalErrorHandlers() {
     const reason = event.reason || { code: "unhandled-promise", message: "Promessa rejeitada sem tratamento." };
     const msg = recordTechnicalError("Erro Assíncrono", reason);
     setStatusBanner(msg, "error");
+    setEntradaStatus(msg);
   });
 }
 
@@ -4447,7 +4460,9 @@ function updateActiveSectionIndicator(sectionId) {
     : "dados-agente";
   state.activeSectionId = cleanId;
 
-  const indicatorEl = document.getElementById("secao-ativa-nome");
+  const indicatorEl =
+    document.getElementById("secao-atual-topo") ||
+    document.getElementById("secao-ativa-nome");
   if (indicatorEl) {
     indicatorEl.textContent = getSectionTitleById(cleanId);
   }
@@ -4456,6 +4471,14 @@ function updateActiveSectionIndicator(sectionId) {
   navLinks.forEach((link) => {
     const hrefId = (link.getAttribute("href") || "").replace(/^#/, "");
     link.classList.toggle("aba-btn-ativa", hrefId === cleanId);
+  });
+
+  const navButtons = document.querySelectorAll(".topo .abas .aba-btn[data-secao-alvo]");
+  navButtons.forEach((btn) => {
+    const target = btn.dataset.secaoAlvo || "";
+    const isCurrent = target === cleanId;
+    btn.classList.toggle("aba-btn-ativa", isCurrent);
+    btn.setAttribute("aria-pressed", isCurrent ? "true" : "false");
   });
 }
 
@@ -4649,11 +4672,18 @@ function recalculateSkillsTable() {
     const cells = row.cells;
     if (!cells || cells.length < 2) return;
 
-    const skillNameText = String(cells[0]?.textContent || "");
+    const hasThreeOrMoreCols = cells.length >= 3;
+    const skillNameText = hasThreeOrMoreCols
+      ? String(cells[1]?.textContent || cells[0]?.textContent || "")
+      : String(cells[0]?.textContent || "");
+    const attrSourceText = hasThreeOrMoreCols
+      ? String(cells[2]?.textContent || cells[1]?.textContent || "")
+      : String(cells[1]?.textContent || "");
+
     const hasOverloadAsterisk = skillNameText.includes("*");
     const overloadPenalty = isOverloaded && hasOverloadAsterisk ? OVERLOAD_SKILL_PENALTY : 0;
 
-    const attrBonus = parseAttrBonusFromTag(cells[1]?.textContent || "");
+    const attrBonus = parseAttrBonusFromTag(attrSourceText);
     const selectEl = row.querySelector("select");
     const gradeBonus = parseGradeBonus(selectEl);
 
@@ -4820,15 +4850,37 @@ async function returnToEntryScreen() {
 /* --------------------------------------------------------------------------
    Firebase Initialization & Authentication
    -------------------------------------------------------------------------- */
+async function loadFirebaseModulesWithTimeout(timeoutMs = FIREBASE_INIT_TIMEOUT_MS) {
+  const baseUrl = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
+  const loadPromise = Promise.all([
+    import(`${baseUrl}/firebase-app.js`),
+    import(`${baseUrl}/firebase-auth.js`),
+    import(`${baseUrl}/firebase-firestore.js`)
+  ]);
+
+  let timeoutId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(
+        Object.assign(
+          new Error(`Tempo limite (${Math.round(timeoutMs / 1000)}s) excedido ao carregar o SDK do Firebase.`),
+          { code: "init-timeout" }
+        )
+      );
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([loadPromise, timeoutPromise]);
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
+}
+
 async function initFirebase() {
   setEntradaStatus("Conectando ao Firebase...");
   try {
-    const baseUrl = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
-    const [appMod, authMod, firestoreMod] = await Promise.all([
-      import(`${baseUrl}/firebase-app.js`),
-      import(`${baseUrl}/firebase-auth.js`),
-      import(`${baseUrl}/firebase-firestore.js`)
-    ]);
+    const [appMod, authMod, firestoreMod] = await loadFirebaseModulesWithTimeout();
 
     const app = appMod.initializeApp(FIREBASE_CONFIG);
     const auth = authMod.getAuth(app);
@@ -4942,9 +4994,16 @@ function togglePasswordVisibility() {
   updatePasswordVisibilityUI();
 }
 
+function getPasswordToggleButton() {
+  return (
+    document.getElementById("auth-toggle-password") ||
+    document.getElementById("btn-toggle-senha")
+  );
+}
+
 function updatePasswordVisibilityUI() {
   const passwordInput = document.getElementById("auth-password");
-  const toggleBtn = document.getElementById("btn-toggle-senha");
+  const toggleBtn = getPasswordToggleButton();
   if (passwordInput) {
     passwordInput.type = state.showPassword ? "text" : "password";
   }
@@ -4953,7 +5012,7 @@ function updatePasswordVisibilityUI() {
     toggleBtn.textContent = state.showPassword ? "Ocultar" : "Mostrar";
     toggleBtn.setAttribute(
       "aria-label",
-      state.showPassword ? "Ocultar senha" : "Mostrar senha"
+      state.showPassword ? "Ocultar senha" : "Mostrar senha enquanto digita"
     );
   }
 }
@@ -5597,6 +5656,8 @@ function setStatusBanner(message, type = "info") {
 /* --------------------------------------------------------------------------
    Event Listeners & Initialization
    -------------------------------------------------------------------------- */
+initGlobalErrorHandlers();
+
 function bindEvents() {
   const btnEntrarOffline = document.getElementById("btn-entrar-offline");
   const btnVoltarEntrada = document.getElementById("btn-voltar-entrada");
@@ -5610,7 +5671,7 @@ function bindEvents() {
 
   const authForm = document.getElementById("auth-form");
   const switchBtn = document.getElementById("btn-auth-switch");
-  const togglePassBtn = document.getElementById("btn-toggle-senha");
+  const togglePassBtn = getPasswordToggleButton();
   const logoutBtn = document.getElementById("btn-logout");
   const deleteSheetBtn = document.getElementById("btn-excluir-ficha");
   const deleteAccountBtn = document.getElementById("btn-excluir-conta");
@@ -5736,6 +5797,16 @@ function bindEvents() {
     });
   });
 
+  const navButtons = document.querySelectorAll(".topo .abas .aba-btn[data-secao-alvo]");
+  navButtons.forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      const targetId = btn.dataset.secaoAlvo || "";
+      if (!TRACKED_SECTIONS.some((sec) => sec.id === targetId)) return;
+      event.preventDefault();
+      navigateToSection(targetId, true);
+    });
+  });
+
   window.addEventListener("hashchange", () => {
     const hashId = (window.location.hash || "").replace(/^#/, "");
     if (TRACKED_SECTIONS.some((sec) => sec.id === hashId)) {
@@ -5808,7 +5879,6 @@ function bindEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  initGlobalErrorHandlers();
   initConsoleSecurityGuard();
   hardenExternalLinks();
   loadCookieConsent();
@@ -5834,5 +5904,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   updateEntryScreenVisibility();
   updateAuthUI();
+  flushErrorLogToDom();
   initFirebase();
 });
