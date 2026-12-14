@@ -239,6 +239,16 @@ let lastRenderedHudSignature = "";
 let lastRenderedNoticeSignature = "";
 let lastRenderedReleaseNoteSignature = "";
 
+function firstEl(...ids) {
+  for (let i = 0; i < ids.length; i += 1) {
+    const id = ids[i];
+    if (!id) continue;
+    const el = document.getElementById(id);
+    if (el) return el;
+  }
+  return null;
+}
+
 function createDefaultAccountSlots() {
   return {
     activeSlotId: "slot-1",
@@ -429,6 +439,9 @@ function resetIsolatedSessionState(options = {}) {
   lastRenderedHudSignature = "";
   lastRenderedNoticeSignature = "";
   lastRenderedReleaseNoteSignature = "";
+
+  const clearConfirmBox = firstEl("sheet-clear-confirm-box", "sheet-clear-confirm");
+  if (clearConfirmBox) clearConfirmBox.hidden = true;
 
   const errBox = document.getElementById("debug-error-box");
   const errList = document.getElementById("debug-error-list");
@@ -4730,13 +4743,13 @@ function acceptCookieConsent() {
 }
 
 function toggleLgpdDetails() {
-  const panel = document.getElementById("lgpd-detalhes-painel");
-  const btn = document.getElementById("btn-lgpd-detalhes");
+  const panel = firstEl("rodape-painel-lgpd", "lgpd-detalhes-painel");
+  const btn = firstEl("btn-rodape-detalhes", "btn-lgpd-detalhes");
   if (!panel || !btn) return;
   const willOpen = panel.hidden;
   panel.hidden = !willOpen;
   btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
-  btn.textContent = willOpen ? "Ocultar detalhes" : "Detalhes e LGPD";
+  btn.textContent = willOpen ? "Ocultar detalhes" : "Detalhes LGPD";
 }
 
 function renderCookieBanner() {
@@ -5019,25 +5032,27 @@ function updatePasswordVisibilityUI() {
 
 function updateAuthUI() {
   const formEl = document.getElementById("auth-form");
-  const sessionEl = document.getElementById("auth-session");
+  const sessionEl = firstEl("auth-logged-in", "auth-session");
+  const offlineBoxEl = document.getElementById("offline-session-box");
   const titleEl = document.getElementById("auth-titulo");
-  const submitBtn = document.getElementById("btn-auth-submit");
-  const switchBtn = document.getElementById("btn-auth-switch");
-  const userEmailEl = document.getElementById("auth-usuario-email");
-  const deleteConfirmBox = document.getElementById("auth-delete-confirm");
-  const slotsBar = document.getElementById("slots-ficha-barra");
-  const backupBar = document.getElementById("ferramentas-backup-barra");
+  const submitBtn = firstEl("auth-submit-btn", "btn-auth-submit");
+  const switchBtn = firstEl("auth-toggle-mode", "btn-auth-switch");
+  const userEmailEl = firstEl("auth-user-email", "auth-usuario-email");
+  const deleteConfirmBox = firstEl("auth-delete-confirm-box", "auth-delete-confirm");
+  const slotsBar = document.querySelector(".slots-ficha-barra") || document.getElementById("slots-ficha-barra");
+  const backupBar = document.querySelector(".ferramentas-backup-barra") || document.getElementById("ferramentas-backup-barra");
 
   updatePasswordVisibilityUI();
 
   if (state.user) {
     if (formEl) formEl.hidden = true;
     if (sessionEl) sessionEl.hidden = false;
+    if (offlineBoxEl) offlineBoxEl.hidden = true;
     if (slotsBar) slotsBar.hidden = false;
     if (backupBar) backupBar.hidden = false;
     if (userEmailEl) {
       const emailText = state.user.email || state.user.uid;
-      renderSafeText(userEmailEl, `Conectado como: ${emailText}`, 140);
+      renderSafeText(userEmailEl, emailText, 140);
     }
     syncSlotDropdownUI();
     updateAdminBarUI();
@@ -5058,11 +5073,12 @@ function updateAuthUI() {
 
   if (state.offlineMode) {
     if (formEl) formEl.hidden = true;
-    if (sessionEl) sessionEl.hidden = false;
+    if (sessionEl) sessionEl.hidden = true;
+    if (offlineBoxEl) offlineBoxEl.hidden = false;
     if (slotsBar) slotsBar.hidden = true;
     if (backupBar) backupBar.hidden = false;
     if (userEmailEl) {
-      userEmailEl.textContent = "Modo Offline / Local (dados temporários apenas nesta guia)";
+      userEmailEl.textContent = "Modo Offline / Local";
     }
     renderUserSupportTickets();
     renderTopTicketHud();
@@ -5071,6 +5087,7 @@ function updateAuthUI() {
 
   if (formEl) formEl.hidden = !state.firebaseReady;
   if (sessionEl) sessionEl.hidden = true;
+  if (offlineBoxEl) offlineBoxEl.hidden = true;
   if (slotsBar) slotsBar.hidden = true;
   if (backupBar) backupBar.hidden = true;
 
@@ -5088,7 +5105,7 @@ function updateAuthUI() {
     switchBtn.textContent =
       state.authMode === "register"
         ? "Já tenho conta? Entrar"
-        : "Não tem conta? Cadastrar";
+        : "Criar nova conta";
   }
   renderUserSupportTickets();
   renderTopTicketHud();
@@ -5117,7 +5134,7 @@ async function handleAuthSubmit(event) {
     return;
   }
 
-  const submitBtn = document.getElementById("btn-auth-submit");
+  const submitBtn = firstEl("auth-submit-btn", "btn-auth-submit");
   if (submitBtn) submitBtn.disabled = true;
 
   try {
@@ -5180,7 +5197,7 @@ async function handleLogout() {
 
 function openDeleteAccountConfirm() {
   if (!state.user || state.offlineMode) return;
-  const box = document.getElementById("auth-delete-confirm");
+  const box = firstEl("auth-delete-confirm-box", "auth-delete-confirm");
   const warningEl = document.getElementById("auth-delete-aviso");
   if (warningEl) {
     const accountLabel = state.user.email || state.user.uid;
@@ -5194,7 +5211,7 @@ function openDeleteAccountConfirm() {
 }
 
 function cancelDeleteAccountConfirm() {
-  const box = document.getElementById("auth-delete-confirm");
+  const box = firstEl("auth-delete-confirm-box", "auth-delete-confirm");
   if (box) box.hidden = true;
 }
 
@@ -5203,8 +5220,8 @@ async function handleConfirmDeleteAccount() {
   if (!state.firebaseReady || !state.db || !state.auth || !state.firebaseModules) return;
 
   state.isDeleting = true;
-  const confirmBtn = document.getElementById("btn-confirmar-excluir-conta");
-  const cancelBtn = document.getElementById("btn-cancelar-excluir-conta");
+  const confirmBtn = firstEl("auth-delete-confirm-btn", "btn-confirmar-excluir-conta");
+  const cancelBtn = firstEl("auth-delete-cancel-btn", "btn-cancelar-excluir-conta");
   if (confirmBtn) confirmBtn.disabled = true;
   if (cancelBtn) cancelBtn.disabled = true;
 
@@ -5516,6 +5533,9 @@ async function persistSheet(forceCloud = false) {
   if (state.offlineMode) {
     saveLocalSheet(payload);
     state.lastSavedSnapshot = snapshot;
+    if (forceCloud) {
+      setStatusBanner("Ficha atualizada na memória desta sessão offline.", "success");
+    }
     return;
   }
 
@@ -5567,7 +5587,7 @@ async function persistSheet(forceCloud = false) {
     setStatusBanner(
       isCurrentUserAdmin() && targetUid !== state.user.uid
         ? `Alterações salvas na ficha do UID ${targetUid}.`
-        : "Ficha salva automaticamente na nuvem.",
+        : "Ficha salva na nuvem com sucesso.",
       "success"
     );
   } catch (err) {
@@ -5588,6 +5608,9 @@ async function handleDeleteSheet() {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
   }
+
+  const clearConfirmBox = firstEl("sheet-clear-confirm-box", "sheet-clear-confirm");
+  if (clearConfirmBox) clearConfirmBox.hidden = true;
 
   if (state.offlineMode) {
     clearLocalSheet();
@@ -5661,40 +5684,68 @@ initGlobalErrorHandlers();
 function bindEvents() {
   const btnEntrarOffline = document.getElementById("btn-entrar-offline");
   const btnVoltarEntrada = document.getElementById("btn-voltar-entrada");
-  const btnAbrirSuporteEntrada = document.getElementById("btn-abrir-suporte-entrada");
-  const btnAbrirSuporteTopo = document.getElementById("btn-abrir-suporte-topo");
+  const btnIrLoginNuvem = document.getElementById("btn-ir-login-nuvem");
+  const btnSaveSheet = document.getElementById("btn-save-sheet");
+  const btnSyncCloud = document.getElementById("auth-sync-btn");
+
+  const supportOpenButtons = [
+    document.getElementById("btn-abrir-suporte-entrada"),
+    document.getElementById("btn-abrir-suporte"),
+    document.getElementById("btn-abrir-suporte-topo"),
+    document.getElementById("btn-abrir-suporte-sessao"),
+    document.getElementById("btn-abrir-suporte-offline"),
+    document.getElementById("btn-abrir-suporte-rodape")
+  ].filter(Boolean);
+
   const btnFecharSuporte = document.getElementById("btn-fechar-suporte");
   const suporteModal = document.getElementById("suporte-modal");
   const suporteForm = document.getElementById("suporte-form");
-  const btnCopiarDiagSuporte = document.getElementById("btn-copiar-diag-suporte");
+  const btnCopiarDiagSuporte = firstEl("btn-copiar-suporte", "btn-copiar-diag-suporte");
   const btnAtualizarOnline = document.getElementById("btn-atualizar-online");
 
   const authForm = document.getElementById("auth-form");
-  const switchBtn = document.getElementById("btn-auth-switch");
+  const switchBtn = firstEl("auth-toggle-mode", "btn-auth-switch");
   const togglePassBtn = getPasswordToggleButton();
-  const logoutBtn = document.getElementById("btn-logout");
-  const deleteSheetBtn = document.getElementById("btn-excluir-ficha");
-  const deleteAccountBtn = document.getElementById("btn-excluir-conta");
-  const confirmDeleteAccountBtn = document.getElementById("btn-confirmar-excluir-conta");
-  const cancelDeleteAccountBtn = document.getElementById("btn-cancelar-excluir-conta");
-  const acceptLgpdBtn = document.getElementById("btn-lgpd-aceitar");
-  const lgpdDetailsBtn = document.getElementById("btn-lgpd-detalhes");
+  const logoutBtn = firstEl("auth-logout-btn", "btn-logout");
+
+  const deleteSheetOpenBtn = firstEl("sheet-clear-open-btn", "btn-excluir-ficha");
+  const deleteSheetOfflineBtn = document.getElementById("sheet-clear-offline-btn");
+  const deleteSheetConfirmBox = firstEl("sheet-clear-confirm-box", "sheet-clear-confirm");
+  const deleteSheetConfirmBtn = firstEl("sheet-clear-confirm-btn", "btn-confirmar-excluir-ficha");
+  const deleteSheetCancelBtn = firstEl("sheet-clear-cancel-btn", "btn-cancelar-excluir-ficha");
+
+  const deleteAccountBtn = firstEl("auth-delete-open-btn", "btn-excluir-conta");
+  const confirmDeleteAccountBtn = firstEl("auth-delete-confirm-btn", "btn-confirmar-excluir-conta");
+  const cancelDeleteAccountBtn = firstEl("auth-delete-cancel-btn", "btn-cancelar-excluir-conta");
+
+  const acceptLgpdBtn = firstEl("lgpd-accept-btn", "btn-lgpd-aceitar");
+  const lgpdDetailsBtn = firstEl("btn-rodape-detalhes", "btn-lgpd-detalhes");
 
   const slotSelect = document.getElementById("ficha-slot-select");
-  const btnNovaFicha = document.getElementById("btn-nova-ficha");
-  const btnRemoverSlot = document.getElementById("btn-remover-slot");
-  const btnExportJson = document.getElementById("btn-exportar-json");
-  const btnImportJson = document.getElementById("btn-importar-json");
-  const inputImportJsonFile = document.getElementById("input-importar-json-file");
-  const btnPrintSheet = document.getElementById("btn-imprimir-ficha");
+  const btnNovaFicha = firstEl("btn-novo-slot-ficha", "btn-nova-ficha");
+  const btnRemoverSlot = firstEl("btn-excluir-slot-ficha", "btn-remover-slot");
+  const btnExportJson = firstEl("btn-exportar-json-usuario", "btn-exportar-json");
+  const btnImportJson = firstEl("btn-importar-json-usuario", "btn-importar-json");
+  const inputImportJsonFile = firstEl("input-arquivo-json-usuario", "input-importar-json-file");
+  const btnPrintSheet = firstEl("btn-imprimir-ficha-pdf", "btn-imprimir-ficha");
 
-  const btnAddHab = document.getElementById("btn-adicionar-hab");
-  const btnGuildaGastar = document.getElementById("btn-guilda-gastar");
+  const btnAddHab = firstEl("btn-adicionar-habilidade", "btn-adicionar-hab");
+  const btnGuildaGastar = firstEl("btn-guilda-gastar-moedas", "btn-guilda-gastar");
 
   if (btnEntrarOffline) btnEntrarOffline.addEventListener("click", enterOfflineMode);
   if (btnVoltarEntrada) btnVoltarEntrada.addEventListener("click", returnToEntryScreen);
-  if (btnAbrirSuporteEntrada) btnAbrirSuporteEntrada.addEventListener("click", openSupportModal);
-  if (btnAbrirSuporteTopo) btnAbrirSuporteTopo.addEventListener("click", openSupportModal);
+  if (btnIrLoginNuvem) btnIrLoginNuvem.addEventListener("click", returnToEntryScreen);
+  if (btnSaveSheet) {
+    btnSaveSheet.addEventListener("click", () => persistSheet(true));
+  }
+  if (btnSyncCloud) {
+    btnSyncCloud.addEventListener("click", () => persistSheet(true));
+  }
+
+  supportOpenButtons.forEach((btn) => {
+    btn.addEventListener("click", openSupportModal);
+  });
+
   if (btnFecharSuporte) btnFecharSuporte.addEventListener("click", closeSupportModal);
   if (suporteModal) {
     suporteModal.addEventListener("click", (e) => {
@@ -5718,7 +5769,28 @@ function bindEvents() {
   }
   if (togglePassBtn) togglePassBtn.addEventListener("click", togglePasswordVisibility);
   if (logoutBtn) logoutBtn.addEventListener("click", handleLogout);
-  if (deleteSheetBtn) deleteSheetBtn.addEventListener("click", handleDeleteSheet);
+
+  if (deleteSheetOpenBtn) {
+    deleteSheetOpenBtn.addEventListener("click", () => {
+      if (deleteSheetConfirmBox) {
+        deleteSheetConfirmBox.hidden = !deleteSheetConfirmBox.hidden;
+      } else {
+        handleDeleteSheet();
+      }
+    });
+  }
+  if (deleteSheetOfflineBtn) {
+    deleteSheetOfflineBtn.addEventListener("click", handleDeleteSheet);
+  }
+  if (deleteSheetConfirmBtn) {
+    deleteSheetConfirmBtn.addEventListener("click", handleDeleteSheet);
+  }
+  if (deleteSheetCancelBtn) {
+    deleteSheetCancelBtn.addEventListener("click", () => {
+      if (deleteSheetConfirmBox) deleteSheetConfirmBox.hidden = true;
+    });
+  }
+
   if (deleteAccountBtn) deleteAccountBtn.addEventListener("click", openDeleteAccountConfirm);
   if (confirmDeleteAccountBtn) confirmDeleteAccountBtn.addEventListener("click", handleConfirmDeleteAccount);
   if (cancelDeleteAccountBtn) cancelDeleteAccountBtn.addEventListener("click", cancelDeleteAccountConfirm);
@@ -5819,91 +5891,96 @@ function bindEvents() {
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      sendPresenceHeartbeat();
-      if (isCurrentUserAdmin()) {
-        refreshAdminOnlineUsersTable();
-        refreshAdminSupportInbox();
-      }
-      if (pruneExpiredNoticeInMemory()) {
-        renderPlayerNoticeBanner();
-        renderAdminCommandFunctionsBelow();
-      }
       renderTopTicketHud();
+      if (state.user && !state.offlineMode) {
+        sendPresenceHeartbeat();
+        if (isCurrentUserAdmin()) {
+          refreshAdminOnlineUsersTable();
+          refreshAdminSupportInbox();
+        }
+      }
+    }
+  });
+
+  window.addEventListener("beforeunload", () => {
+    if (isInspectionReadOnlyActive()) return;
+    if (state.offlineMode) {
+      saveLocalSheet(buildSanitizedCloudPayload());
     }
   });
 
   const mainEl = document.querySelector("main.container");
   if (mainEl) {
-    const onFormMutate = (event) => {
+    const handleSheetMutation = (event) => {
       const target = event.target;
       if (!target || target.closest("#login-firebase")) return;
-      if (target.id === "suporte-mensagem") return;
-
-      if (isInspectionReadOnlyActive()) {
-        if (target.tagName === "SELECT" || target.type === "checkbox") {
-          event.preventDefault();
-        }
-        setStatusBanner("Modo somente leitura ativo: alterações não serão salvas.", "warning");
+      if (
+        target.id === "hab-nome-input" ||
+        target.id === "hab-tipo-input" ||
+        target.id === "hab-custo-input" ||
+        target.id === "hab-desc-input" ||
+        target.id === "guilda-gasto-valor" ||
+        target.id === "guilda-gasto-motivo" ||
+        target.id === "suporte-mensagem"
+      ) {
         return;
       }
 
-      if (event.type === "change" && target.id !== "habilidades-nen-json") {
-        const normalized = normalizeControlValue(target, target.value);
-        if (target.type !== "checkbox" && target.value !== normalized) {
-          target.value = normalized;
+      if (isInspectionReadOnlyActive()) {
+        applySheetReadOnlyState();
+        return;
+      }
+
+      if (target.id === "rank-val") {
+        target.value = normalizeRankValue(target.value);
+      } else if (target.type === "number") {
+        const cleanNum = normalizeNumericValue(target.id || "", target.value);
+        if (cleanNum !== "" && target.value !== cleanNum) {
+          target.value = cleanNum;
         }
       }
 
       recalculateSkillsTable();
       syncNenThemeFromSheet(false);
-      saveCurrentFormIntoActiveSlotMemory();
-
       if (isCurrentUserAdmin()) {
         syncAdminQuickInputsFromSheet();
-        if (state.adminActiveCommand === "/stats") {
-          const nvEl = document.getElementById("admin-fn-nv");
-          const rkEl = document.getElementById("admin-fn-rank");
-          const slEl = document.getElementById("admin-fn-slots");
-          if (nvEl && document.activeElement !== nvEl) nvEl.value = state.adminDraftNv;
-          if (rkEl && document.activeElement !== rkEl) rkEl.value = state.adminDraftRank;
-          if (slEl && document.activeElement !== slEl) slEl.value = state.adminDraftSlots;
+        if (state.adminActiveCommand === "/diff") {
+          handleAdminShowDiff();
         }
       }
-
       scheduleAutoSave();
     };
 
-    mainEl.addEventListener("input", onFormMutate);
-    mainEl.addEventListener("change", onFormMutate);
+    mainEl.addEventListener("input", handleSheetMutation);
+    mainEl.addEventListener("change", handleSheetMutation);
   }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   initConsoleSecurityGuard();
   hardenExternalLinks();
+  resetIsolatedSessionState({ keepOffline: false, rotateSessionId: false });
+  loadSupportTicketsLocal();
   loadCookieConsent();
   bindEvents();
+  ensureSiteReleaseNotesBannerElement();
+  ensureAdminSupportInboxElement();
+  ensureTopTicketHudElement();
+  startTicketLiveClock();
   renderGuildShopCatalog();
   renderNenAbilitiesList();
   recalculateSkillsTable();
   syncNenThemeFromSheet(true);
-  ensurePlayerNoticeBannerElement();
-  ensureSiteReleaseNotesBannerElement();
-  ensureTopTicketHudElement();
-  renderPlayerNoticeBanner();
-  renderSiteReleaseNotesBanner();
-  renderTopTicketHud();
-  startTicketLiveClock();
-
-  const initialHashId = (window.location.hash || "").replace(/^#/, "");
-  showOnlySection(
-    TRACKED_SECTIONS.some((sec) => sec.id === initialHashId)
-      ? initialHashId
-      : "dados-agente"
-  );
-
   updateEntryScreenVisibility();
   updateAuthUI();
-  flushErrorLogToDom();
+  renderSiteReleaseNotesBanner();
+  renderTopTicketHud();
+
+  const initialHash = (window.location.hash || "").replace(/^#/, "");
+  const initialSection = TRACKED_SECTIONS.some((sec) => sec.id === initialHash)
+    ? initialHash
+    : "dados-agente";
+  showOnlySection(initialSection);
+
   initFirebase();
 });
