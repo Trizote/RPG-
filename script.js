@@ -1572,6 +1572,11 @@ function formatLastSeenRelative(lastSeenMs) {
 function renderOnlineUsersTable(onlineEntries) {
   const tbody = document.getElementById("tbody-usuarios-online");
   const summaryEl = document.getElementById("admin-online-resumo");
+  const section = document.getElementById("admin-online-section");
+  if (section && isCurrentUserAdmin() && state.user && !state.offlineMode) {
+    section.hidden = false;
+    section.style.display = "";
+  }
   if (!tbody) return;
 
   tbody.innerHTML = "";
@@ -1861,9 +1866,17 @@ function renderAdminSupportInbox(tickets) {
   const listBox = document.getElementById("admin-support-lista");
   if (!section || !summary || !listBox) return;
 
-  const show = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
-  section.hidden = !show;
-  if (!show) return;
+  const isAdminSession = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
+  if (isAdminSession) {
+    section.hidden = false;
+    section.style.display = "";
+  } else if (state.offlineMode) {
+    section.hidden = true;
+    section.style.display = "none";
+    return;
+  } else {
+    return;
+  }
 
   listBox.innerHTML = "";
 
@@ -2031,24 +2044,37 @@ async function refreshAdminSupportInbox() {
   }
 }
 
-function updateAdminOnlineSectionVisibility() {
+function updateAdminOnlineSectionVisibility(forceRefresh = false) {
   const section = document.getElementById("admin-online-section");
   ensureAdminSupportInboxElement();
   const supportSec = document.getElementById("admin-support-inbox-section");
 
-  const show = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
-  if (section) {
-    section.hidden = !show;
-    section.style.display = show ? "" : "none";
-  }
-  if (supportSec) {
-    supportSec.hidden = !show;
-    supportSec.style.display = show ? "" : "none";
+  const isAdminSession = Boolean(isCurrentUserAdmin() && state.user && !state.offlineMode);
+  if (isAdminSession) {
+    if (section) {
+      section.hidden = false;
+      section.style.display = "";
+    }
+    if (supportSec) {
+      supportSec.hidden = false;
+      supportSec.style.display = "";
+    }
+    if (forceRefresh) {
+      refreshAdminOnlineUsersTable();
+      refreshAdminSupportInbox();
+    }
+    return;
   }
 
-  if (show) {
-    refreshAdminOnlineUsersTable();
-    refreshAdminSupportInbox();
+  if (state.offlineMode) {
+    if (section) {
+      section.hidden = true;
+      section.style.display = "none";
+    }
+    if (supportSec) {
+      supportSec.hidden = true;
+      supportSec.style.display = "none";
+    }
   }
 }
 
@@ -3818,15 +3844,22 @@ function renderAdminCommandFunctionsBelow() {
   box.appendChild(helpList);
 }
 
-function updateAdminBarUI() {
+function updateAdminBarUI(forceRefresh = false) {
   const bar = document.getElementById("admin-uid-bar");
 
   if (!isCurrentUserAdmin()) {
+    if (!state.user) {
+      if (bar) {
+        bar.hidden = true;
+        bar.style.display = "none";
+      }
+      return;
+    }
     state.adminReadOnly = false;
     state.adminActiveCommand = "";
     state.adminAllCommandsActive = false;
     applySheetReadOnlyState();
-    updateAdminOnlineSectionVisibility();
+    updateAdminOnlineSectionVisibility(false);
     if (bar) {
       bar.hidden = true;
       bar.style.display = "none";
@@ -3851,7 +3884,7 @@ function updateAdminBarUI() {
     }
   }
 
-  updateAdminOnlineSectionVisibility();
+  updateAdminOnlineSectionVisibility(forceRefresh);
   applySheetReadOnlyState();
   syncAdminQuickInputsFromSheet();
   renderActiveCommandsStrip();
@@ -4947,7 +4980,7 @@ async function initFirebase() {
         const activeUid = getActiveTargetUid() || user.uid;
         startNoticeRealtimeListener(activeUid);
         await loadSheetFromCloud(activeUid);
-        updateAdminBarUI();
+        updateAdminBarUI(true);
       } else {
         const wasLoggedIn = Boolean(state.user);
         state.user = null;
@@ -5966,21 +5999,22 @@ document.addEventListener("DOMContentLoaded", () => {
   ensureSiteReleaseNotesBannerElement();
   ensureAdminSupportInboxElement();
   ensureTopTicketHudElement();
-  startTicketLiveClock();
+  renderSiteReleaseNotesBanner();
   renderGuildShopCatalog();
   renderNenAbilitiesList();
+  renderUserSupportTickets();
+  renderTopTicketHud();
+  startTicketLiveClock();
+
+  const initialHashId = (window.location.hash || "").replace(/^#/, "");
+  const initialSectionId = TRACKED_SECTIONS.some((sec) => sec.id === initialHashId)
+    ? initialHashId
+    : "dados-agente";
+  showOnlySection(initialSectionId);
+
   recalculateSkillsTable();
   syncNenThemeFromSheet(true);
   updateEntryScreenVisibility();
   updateAuthUI();
-  renderSiteReleaseNotesBanner();
-  renderTopTicketHud();
-
-  const initialHash = (window.location.hash || "").replace(/^#/, "");
-  const initialSection = TRACKED_SECTIONS.some((sec) => sec.id === initialHash)
-    ? initialHash
-    : "dados-agente";
-  showOnlySection(initialSection);
-
   initFirebase();
 });
