@@ -590,6 +590,13 @@ input:focus, select:focus, textarea:focus {
 }
 
 /* Tabela Online do Administrador */
+#admin-online-section:not([hidden]),
+#admin-support-inbox-section:not([hidden]) {
+  position: sticky;
+  top: 76px;
+  z-index: 40;
+}
+
 .admin-online-toolbar {
   display: flex;
   flex-wrap: wrap;
