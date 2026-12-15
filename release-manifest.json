@@ -1,9 +1,17 @@
 {
-  "version": "4c8eaa1",
-  "updatedAt": "2026-12-15T00:04:06.048Z",
-  "title": "update script.js",
+  "version": "8b2410b",
+  "updatedAt": "2026-12-15T00:13:32.474Z",
+  "title": "update style.css",
   "files": [
-    "script.js"
+    "style.css"
   ],
-  "added": []
+  "added": [
+    "#admin-online-section:not([hidden]),",
+    "#admin-support-inbox-section:not([hidden]) {",
+    "position: sticky;",
+    "top: 76px;",
+    "z-index: 40;",
+    "}",
+    "}"
+  ]
 }
