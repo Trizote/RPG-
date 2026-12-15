@@ -43,7 +43,6 @@ const STORAGE_KEYS = Object.freeze({
   SUPPORT_TICKETS: "ordem_de_arkan_support_tickets_v1"
 });
 
-// Mantenha aqui APENAS os itens da atualização atual e altere `version` a cada nova publicação
 const SITE_RELEASE_NOTE = Object.freeze({
   version: "2026-12-07-hud-e-novidades-limpas",
   title: "Novidades da Atualização",
