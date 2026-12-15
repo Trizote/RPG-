@@ -5196,6 +5196,46 @@ async function handleAuthSubmit(event) {
   }
 }
 
+async function handlePasswordReset(event) {
+  if (event) {
+    event.preventDefault();
+    if (event.isTrusted === false) return;
+  }
+
+  if (!state.firebaseReady || !state.auth || !state.firebaseModules?.authMod?.sendPasswordResetEmail) {
+    const msg = "Firebase ainda não está pronto. Aguarde ou verifique a conexão.";
+    setStatusBanner(msg, "error");
+    setEntradaStatus(msg);
+    return;
+  }
+
+  const emailInput = document.getElementById("auth-email");
+  const email = sanitizeSingleLine(emailInput ? emailInput.value : "", 160);
+  if (!email) {
+    const msg = "Digite o e-mail no campo de e-mail para enviar o link de redefinição.";
+    setStatusBanner(msg, "warning");
+    setEntradaStatus(msg);
+    if (emailInput) emailInput.focus();
+    return;
+  }
+
+  const resetBtn = document.getElementById("btn-redefinir-senha");
+  if (resetBtn) resetBtn.disabled = true;
+
+  try {
+    await state.firebaseModules.authMod.sendPasswordResetEmail(state.auth, email);
+    const msg = `Se houver uma conta associada a ${email}, um link de redefinição de senha foi enviado. Verifique caixa de entrada e spam.`;
+    setStatusBanner(msg, "success");
+    setEntradaStatus(msg);
+  } catch (err) {
+    const msg = recordTechnicalError("Redefinir Senha", err);
+    setStatusBanner(msg, "error");
+    setEntradaStatus(msg);
+  } finally {
+    if (resetBtn) resetBtn.disabled = false;
+  }
+}
+
 async function handleLogout() {
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
@@ -5737,6 +5777,7 @@ function bindEvents() {
 
   const authForm = document.getElementById("auth-form");
   const switchBtn = firstEl("auth-toggle-mode", "btn-auth-switch");
+  const resetPasswordBtn = document.getElementById("btn-redefinir-senha");
   const togglePassBtn = getPasswordToggleButton();
   const logoutBtn = firstEl("auth-logout-btn", "btn-logout");
 
@@ -5798,6 +5839,9 @@ function bindEvents() {
     switchBtn.addEventListener("click", () => {
       setAuthMode(state.authMode === "login" ? "register" : "login");
     });
+  }
+  if (resetPasswordBtn) {
+    resetPasswordBtn.addEventListener("click", handlePasswordReset);
   }
   if (togglePassBtn) togglePassBtn.addEventListener("click", togglePasswordVisibility);
   if (logoutBtn) logoutBtn.addEventListener("click", handleLogout);
@@ -6015,5 +6059,6 @@ document.addEventListener("DOMContentLoaded", () => {
   syncNenThemeFromSheet(true);
   updateEntryScreenVisibility();
   updateAuthUI();
+  updateAdminBarUI();
   initFirebase();
 });
